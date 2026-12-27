@@ -328,6 +328,8 @@ async function observe(test, client) {
       for (const h of ['User-Agent', 'Accept-Encoding', 'Content-Length']) delete headers[h];
       seen.json = { message, name, code, status, response, config: { url, method, baseURL, params, data, auth, timeout, redact, headers } };
     }
+    // Advice about Node's own flags.
+    if (seen.error?.message) seen.error.message = seen.error.message.replace(/; if the root CA is installed locally, .*$/, '');
     if (test.anyMessage && seen.error) delete seen.error.message;
     if (test.anyConnections) delete seen.connections;
     if (test.anySent) delete seen.sent;

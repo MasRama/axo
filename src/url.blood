@@ -168,7 +168,7 @@ priv fn target(url: str, query: str = "") -> Target fails { Error } {
     if host.is_empty() { fail bad }
     let query_at = cut
     while query_at < end && text.byte(query_at) != '?' { query_at += 1 }
-    let path = dots(escape(text[cut..query_at].clone().replace("\\", "/"), "\"<>`{}"))
+    let path = dots(escape(text[cut..query_at].clone().replace("\\", "/"), "\"<>^`{}"))
     let own = escape(text[query_at..end].clone(), "\"<>'")
     Target { scheme, host, port, path: escape(add_query("$path$own", query), ""), auth }
 }
