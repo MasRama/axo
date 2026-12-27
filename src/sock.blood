@@ -1,0 +1,460 @@
+/// One connection, plain or TLS, whose every wait ends at a deadline.
+namespace axo
+
+/// Why a connection could not be opened or used.
+priv enum Fault {
+    Timeout,
+    Canceled,
+    /// Connecting to the address in `error.path` failed.
+    Dial { error: std.sys.IoError },
+    Io { error: std.sys.IoError },
+    Tls { error: tls.Error },
+    /// A host name with no address of the wanted family.
+    NoAddress { host: str },
+    BadName { host: str },
+    /// The peer closed before it had sent a whole response head.
+    Hangup,
+    /// The peer closed before the body was complete.
+    Cut,
+    /// What came back is not HTTP, in the words of Node's parser.
+    BadReply { code: Code, message: str },
+    /// More came out than `max_content_length` allows.
+    TooLong,
+    /// The body is not what its `Content-Encoding` says.
+    Broken { detail: str },
+    /// An error that is complete already.
+    Given { error: Error },
+}
+
+/// How long to wait: up to `until` on the clock, or until `signal` is cancelled.
+@derive(Copy)
+priv struct Limit { until: Option<u64> = .None, signal: Option<Signal> = .None }
+
+priv enum Line {
+    Closed,
+    Clear { fd: std.os.Fd },
+    Secure { stream: tls.io.Stream },
+}
+
+/// `rx` holds what has arrived and is not read yet, `ended` says that nothing more will.
+priv struct Sock {
+    line: Line,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    /// TLS agreed on HTTP/2.
+    h2: bool = false,
+    talk: Option<Talk> = .None,
+    /// TLS with a server behind a proxy that speaks TLS itself. `wire` holds what it has not read yet.
+    inner: Option<tls.Session> = .None,
+    wire: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ended: bool = false,
+}
+
+priv const TAG: std.sys.Token = std.sys.Token { raw: 1 };
+priv const READ_CHUNK: u64 = 65_536;
+priv const ABORT_SLICE: u64 = 50_000_000;
+
+priv fn io_fault(e: std.sys.IoError) -> Fault {
+    match e.kind {
+        .TimedOut => .Timeout,
+        .Other(code) if code == std.os.ECANCELED => .Canceled,
+        _ => .Io(e.clone()),
+    }
+}
+
+priv fn dial_fault(e: std.sys.IoError, to: str) -> Fault {
+    match io_fault(e) { .Io { error } => .Dial(std.sys.IoError { kind: error.kind, path: to.clone() }), other => other.clone() }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other(code) => code == std.os.EAGAIN, _ => false }
+}
+
+priv fn wait_for(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest, limit: Limit)
+    needs { std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    try { std.sys.Poll.modify_fd(mut poll, fd, TAG, want)? } catch { e => fail io_fault(e) }
+    loop {
+        if limit.signal is .Some(s) && Aborts.is_aborted(s) { fail .Canceled }
+        // A signal does not wake the poll, so look at it now and then.
+        let until = match limit.signal {
+            .None => limit.until,
+            .Some(_) => {
+                let slice = std.sys.Clock.now() + ABORT_SLICE
+                Option.Some(std.num.min(limit.until ?? slice, slice))
+            },
+        }
+        let got = try { http.poll.wait_until(mut poll, mut events, until)? } catch { e => fail io_fault(e) }
+        match got {
+            .Ready => return,
+            .Cancelled => fail .Canceled,
+            .TimedOut => if limit.until is .Some(end) && std.sys.Clock.now() >= end { fail .Timeout },
+        }
+    }
+}
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+priv fn writable() -> std.sys.Interest { std.sys.Interest.of(.Writable) }
+priv fn both() -> std.sys.Interest { readable().with(.Writable) }
+
+fn Sock.wrap(move fd: std.os.Fd) -> Sock needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let failed: Option<Fault> = .None
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail io_fault(e) },
+    }
+    match try std.sys.Poll.register_fd(mut poll, fd.borrow(), TAG, readable()) { .Ok(_) => {}, .Err(e) => failed = .Some(io_fault(e)) }
+    match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => {}, .Err(e) => failed = .Some(io_fault(e)) }
+    let out = Sock { line: .Clear(fd), poll, events: [] }
+    if failed is .Some(f) { let why = f.clone(); out.close(); fail why }
+    out
+}
+
+/// Connects to the first of `hosts` that answers.
+fn Sock.dial(hosts: Vec<str>, port: u16, limit: Limit) -> Sock needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let last: Fault = .Timeout
+    for i in 0..hosts.len() {
+        let addr = match try std.sys.SocketAddr.parse_ip(hosts[i], port) { .Ok(a) => a, .Err(_) => continue }
+        // One address that never answers must not use up the time of the others.
+        let mine = limit
+        if i + 1 < hosts.len() {
+            let turn = std.sys.Clock.now() + 2_000_000_000
+            mine.until = match limit.until { .Some(end) if end < turn => .Some(end), _ => .Some(turn) }
+        }
+        match try dial_one(addr, mine) {
+            .Ok(sock) => return sock,
+            .Err(.Canceled) => fail .Canceled,
+            .Err(e) => last = e.clone(),
+        }
+        if limit.until is .Some(end) && std.sys.Clock.now() >= end { fail .Timeout }
+    }
+    fail last
+}
+
+priv fn dial_one(addr: std.sys.SocketAddr, limit: Limit) -> Sock needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let started = try { std.sys.Net.connect_start(addr)? } catch { e => fail dial_fault(e, addr.text()) }
+    match move started {
+        .Connected(fd) => Sock.wrap(move fd)?,
+        .InProgress(fd) => {
+            let sock = Sock.wrap(move fd)?
+            match try sock.finish_dial(addr, limit) {
+                .Ok(_) => sock,
+                .Err(e) => { let why = e.clone(); sock.close(); fail why },
+            }
+        },
+    }
+}
+
+fn Sock.finish_dial(mut s: Sock, addr: std.sys.SocketAddr, limit: Limit) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    if s.line is .Clear(fd) {
+        wait_for(fd.borrow(), mut s.poll, mut s.events, writable(), limit)?
+        try { std.sys.Net.connect_finish(fd)? } catch { e => fail dial_fault(e, addr.text()) }
+    }
+}
+
+/// Starts TLS as a client of `host`, on this connection.
+fn Sock.secure(move s: Sock, host: str, roots: tls.TrustStore, h2: bool, limit: Limit) -> Sock
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Aborts } fails { Fault } {
+    if s.line is .Secure(_) { return Sock.nest(move s, host, roots, limit)? }
+    let Sock { line, poll, events, inner, .. } = move s
+    end_session(move inner)
+    let fd = match move line {
+        .Clear(fd) => fd,
+        other => { std.sys.Poll.close(mut poll) ?? (); shut_line(move other); fail .Hangup },
+    }
+    let name = match try tls.ServerName.parse(host) {
+        .Ok(n) => n,
+        .Err(_) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            std.sys.Net.close_quiet(move fd)
+            fail .BadName(host.clone())
+        },
+    }
+    let seed = match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => bytes,
+        .Err(e) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(std.sys.io_of(e.code, "random"))
+        },
+    }
+    let config = tls.ClientConfig {
+        server_name: name,
+        roots: roots.clone(),
+        alpn: if h2 { ["h2"] } else { ["http/1.1"] },
+    }
+    let hs = tls.io.Handshake.client_manual(move config, move fd, tls.array32(seed), std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = hs) {
+        match move (try hs.advance()) {
+            .Err(error) => { std.sys.Poll.close(mut poll) ?? (); fail .Tls(error) },
+            .Ok(.Open(stream)) => {
+                let agreed = stream.alpn() is .Some(p) && p == "h2"
+                break Sock { line: .Secure(stream), poll, events, h2: agreed }
+            },
+            .Ok(.Waiting(next)) => {
+                let want = if next.wants_write() { both() } else { readable() }
+                match try wait_for(next.borrow_fd(), mut poll, mut events, want, limit) {
+                    .Ok(_) => continue(next),
+                    .Err(e) => { let why = e.clone(); std.sys.Poll.close(mut poll) ?? (); next.close(); fail why },
+                }
+            },
+        }
+    }
+}
+
+/// TLS inside the TLS of a proxy.
+fn Sock.nest(move s: Sock, host: str, roots: tls.TrustStore, limit: Limit) -> Sock
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Aborts } fails { Fault } {
+    let name = match try tls.ServerName.parse(host) { .Ok(n) => n, .Err(_) => { Sock.close(move s); fail .BadName(host.clone()) } }
+    let seed = match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => bytes,
+        .Err(e) => { Sock.close(move s); fail .Io(std.sys.io_of(e.code, "random")) },
+    }
+    let config = tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }
+    s.wire = std.mem.replace(mut s.rx, std.bytes.Bytes.new())
+    let start = tls.TlsHandshake.client(move config, tls.array32(seed), std.sys.Clock.wall())
+    loop (hs: tls.TlsHandshake = start) {
+        let out = std.bytes.Bytes.new()
+        let step = try tls.TlsHandshake.step(move hs, mut s.wire, mut out)
+        // An alert is worth sending, but the failure it tells of matters more.
+        let sent = Sock.send_raw(mut s, out, limit)
+        match move step {
+            .Err(e) => { let why = e.clone(); Sock.close(move s); fail .Tls(why) },
+            .Ok(.Established { session, .. }) => {
+                let old: Option<tls.Session> = move s.inner
+                s.inner = .Some(session)
+                end_session(move old)
+                if sent is .Err(e) { let why = e.clone(); Sock.close(move s); fail why }
+                break s
+            },
+            .Ok(.NeedMore { hs: next }) => {
+                let got: Result<u64, Fault> = match sent {
+                    .Ok(_) => try read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit),
+                    .Err(e) => .Err(e.clone()),
+                }
+                match got {
+                    .Ok(n) if n > 0 => continue(next),
+                    .Ok(_) => { let _ = next.abort(); Sock.close(move s); fail .Hangup },
+                    .Err(e) => { let why = e.clone(); let _ = next.abort(); Sock.close(move s); fail why },
+                }
+            },
+        }
+    }
+}
+
+priv fn end_session(move inner: Option<tls.Session>) { match move inner { .Some(session) => session.abort(), .None => {} } }
+
+/// Reads what is in `wire` with the inner TLS. `true` when some of it is for `rx`.
+fn Sock.open_records(mut s: Sock, mut out: std.bytes.Bytes) -> bool fails { Fault } {
+    let before = s.rx.len()
+    let cur: Option<tls.Session> = move s.inner
+    match move cur {
+        .None => { s.inner = .None; false },
+        .Some(session) => {
+            let got: Result<(), tls.Error> = .Ok(())
+            loop {
+                match try session.open(mut s.wire, mut s.rx, mut out) {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.PeerClosed) => { s.ended = true; break },
+                    .Ok(_) => {},
+                    .Err(e) => { got = .Err(e.clone()); break },
+                }
+            }
+            s.inner = .Some(session)
+            if got is .Err(e) { fail .Tls(e.clone()) }
+            s.rx.len() > before
+        },
+    }
+}
+
+/// Waits for more to arrive in `rx`; `false` when the peer has closed.
+fn Sock.fill(mut s: Sock, limit: Limit) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    if s.inner.is_some() {
+        loop {
+            let out = std.bytes.Bytes.new()
+            let more = Sock.open_records(mut s, mut out)?
+            if out.len() > 0 { let _ = Sock.send_raw(mut s, out, limit) }
+            if more { return true }
+            if s.ended { return false }
+            if read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit)? == 0 { s.ended = true }
+        }
+    }
+    if s.ended { return false }
+    let n = read_line(mut s.line, mut s.poll, mut s.events, mut s.rx, limit)?
+    if n == 0 { s.ended = true }
+    n > 0
+}
+
+/// Takes up to `most` bytes that have arrived.
+fn Sock.take(mut s: Sock, most: u64) -> Vec<u8> {
+    let n = std.num.min(most, s.rx.len())
+    let out = s.rx.view_range(0, n).to_vec()
+    s.rx.consume(n)
+    out
+}
+
+priv fn read_line(mut line: Line, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, limit: Limit) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let cur: Line = move line
+    match move cur {
+        .Closed => { line = .Closed; 0 },
+        .Clear { fd } => {
+            let got = try read_clear(fd, mut poll, mut events, mut into, limit)
+            line = .Clear { fd }
+            match got { .Ok(n) => n, .Err(e) => fail e.clone() }
+        },
+        .Secure { stream } => {
+            let (next, got) = read_secure(move stream, mut poll, mut events, mut into, limit)
+            line = .Secure { stream: next }
+            match got { .Ok(n) => n, .Err(e) => fail e.clone() }
+        },
+    }
+}
+
+priv fn read_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, limit: Limit) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut into, READ_CHUNK) {
+            .Ok(n) => return n,
+            .Err(e) if e.is_interrupted() => continue,
+            .Err(e) if would_block(e) => {},
+            .Err(e) => fail io_fault(e),
+        }
+        wait_for(fd.borrow(), mut poll, mut events, readable(), limit)?
+    }
+}
+
+priv fn read_secure(move stream: tls.io.Stream, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, limit: Limit)
+    -> (tls.io.Stream, Result<u64, Fault>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    loop (cur: tls.io.Stream = stream) {
+        let (next, flow) = cur.read(mut into)
+        match flow {
+            .Moved(n) => break (next, .Ok(n)),
+            // Many servers close without saying so. The framing of the body tells whether it is whole.
+            .Ended | .Failed(.Truncated { .. }) => break (next, .Ok(0)),
+            .Failed(error) => break (next, .Err(.Tls(error.clone()))),
+            .Blocked => {
+                let want = if next.wants_write() { both() } else { readable() }
+                match try wait_for(next.borrow_fd(), mut poll, mut events, want, limit) {
+                    .Ok(_) => continue(next),
+                    .Err(e) => break (next, .Err(e.clone())),
+                }
+            },
+        }
+    }
+}
+
+/// Sends `data`. What arrives meanwhile is kept in `rx`, so a server that answers while it still
+/// reads never waits for a client that only writes.
+fn Sock.write(mut s: Sock, data: std.bytes.Bytes, limit: Limit) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let cur: Option<tls.Session> = move s.inner
+    let sent: Result<(), Fault> = match move cur {
+        .None => { s.inner = .None; Sock.send_raw(mut s, data, limit) },
+        .Some(session) => {
+            let out = std.bytes.Bytes.with_capacity(tls.sealed_len(data.len()))
+            let sealed = session.seal(data.view_of(), mut out)
+            s.inner = .Some(session)
+            match sealed { .Ok(_) => Sock.send_raw(mut s, out, limit), .Err(e) => .Err(.Tls(e.clone())) }
+        },
+    }
+    if sent is .Err(e) { fail e.clone() }
+}
+
+/// Sends `data` on the connection itself, beneath the inner TLS if there is one.
+fn Sock.send_raw(mut s: Sock, data: std.bytes.Bytes, limit: Limit) -> Result<(), Fault> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    let came = std.bytes.Bytes.new()
+    let ended = s.ended
+    let cur: Line = move s.line
+    let sent: Result<(), Fault> = match move cur {
+        .Closed => { s.line = .Closed; .Err(.Hangup) },
+        .Clear { fd } => {
+            let sent = try write_clear(fd, mut s.poll, mut s.events, mut came, mut ended, data, limit)
+            s.line = .Clear { fd }
+            sent
+        },
+        .Secure { stream } => {
+            let (next, sent) = write_secure(move stream, mut s.poll, mut s.events, mut came, mut ended, data, limit)
+            s.line = .Secure { stream: next }
+            sent
+        },
+    }
+    if s.line is .Secure(_) && s.inner.is_some() { s.wire.push_bytes(came.view_of()) } else { s.rx.push_bytes(came.view_of()); s.ended = ended }
+    sent
+}
+
+priv fn write_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut rx: std.bytes.Bytes, mut ended: bool, data: std.bytes.Bytes, limit: Limit)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        match try std.sys.Net.send_from(fd, data, sent) {
+            .Ok(n) => { sent += n; continue },
+            .Err(e) if e.is_interrupted() => continue,
+            .Err(e) if would_block(e) => {},
+            .Err(e) => fail io_fault(e),
+        }
+        wait_for(fd.borrow(), mut poll, mut events, if ended { writable() } else { both() }, limit)?
+        if ended { continue }
+        match try std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK) {
+            .Ok(n) => ended = n == 0,
+            // The write that follows reports what is wrong.
+            .Err(e) => ended = !would_block(e) && !e.is_interrupted(),
+        }
+    }
+}
+
+priv fn write_secure(move stream: tls.io.Stream, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut rx: std.bytes.Bytes, mut ended: bool, data: std.bytes.Bytes, limit: Limit)
+    -> (tls.io.Stream, Result<(), Fault>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    loop (cur: tls.io.Stream = stream, sent: u64 = 0) {
+        let done = sent >= data.len()
+        if done {
+            match cur.flush() {
+                .Done => break (cur, .Ok(())),
+                .Failed(error) => break (cur, .Err(.Tls(error.clone()))),
+                .Pending => {},
+            }
+        } else {
+            let (next, flow) = cur.write(data.view_range(sent, data.len()))
+            match flow {
+                .Moved(n) => continue(next, sent + n),
+                .Ended => break (next, .Err(.Hangup)),
+                .Failed(error) => break (next, .Err(.Tls(error.clone()))),
+                .Blocked => cur = next,
+            }
+        }
+        match try wait_for(cur.borrow_fd(), mut poll, mut events, if ended { writable() } else { both() }, limit) {
+            .Ok(_) => {},
+            .Err(e) => break (cur, .Err(e.clone())),
+        }
+        if ended { continue(cur, sent) }
+        let (after, flow) = cur.read(mut rx)
+        ended = flow is .Ended || flow is .Failed(_)
+        continue(after, sent)
+    }
+}
+
+/// Whether an unused connection can take another request: nothing has arrived and it is still open.
+fn Sock.is_quiet(mut s: Sock) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    if s.ended || s.rx.len() > 0 { return false }
+    let now = Limit { until: .Some(std.sys.Clock.now() + 1) }
+    let waited = match s.line {
+        .Closed => return false,
+        .Clear(fd) => try wait_for(fd.borrow(), mut s.poll, mut s.events, readable(), now),
+        .Secure(stream) => try wait_for(stream.borrow_fd(), mut s.poll, mut s.events, readable(), now),
+    }
+    waited is .Err(.Timeout)
+}
+
+fn Sock.close(move s: Sock) needs { std.sys.Net, std.sys.Poll } {
+    let Sock { line, poll, inner, .. } = move s
+    end_session(move inner)
+    std.sys.Poll.close(mut poll) ?? ()
+    shut_line(move line)
+}
+
+priv fn shut_line(move line: Line) needs { std.sys.Net } {
+    match move line {
+        .Closed => {},
+        .Clear(fd) => std.sys.Net.close_quiet(move fd),
+        .Secure(stream) => stream.close(),
+    }
+}

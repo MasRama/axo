@@ -11,7 +11,42 @@ pub enum Data {
     Search { pairs: Vec<(str, str)> },
     /// Sent as `multipart/form-data`.
     Form { form: FormData },
+    /// A file, sent as it is read from disk.
+    File { path: str },
+    /// A body that is still coming in. Sending one passes it on without holding it in memory.
+    Stream { stream: Stream },
+    /// Sent as [[Source]] hands it out.
+    Source { name: str },
 }
+
+/// The body of a response made with `response_type: .Stream`. Read it to its end or close it.
+@derive(Copy, Eq)
+pub struct Stream { pub id: u64 }
+
+/// The next piece, or `None` at the end.
+pub fn Stream.next(s: Stream) -> Option<Vec<u8>> needs { Adapter } fails { Error } { Adapter.read(s)? }
+
+/// Gives up on the rest.
+pub fn Stream.close(s: Stream) needs { Adapter } { Adapter.close(s) }
+
+/// Everything that is left.
+pub fn Stream.bytes(s: Stream) -> Vec<u8> needs { Adapter } fails { Error } {
+    let out: Vec<u8> = []
+    while s.next()? is .Some(piece) { out.append_cloned(piece) }
+    out
+}
+
+/// Everything that is left, as text.
+pub fn Stream.text(s: Stream) -> str needs { Adapter } fails { Error } { std.text.from_utf8_lossy(s.bytes()?) }
+
+/// Hands out request bodies piece by piece. Provide a layer of your own, and send
+/// `axo.Data.Source("name")`; `next` is called with that name until it gives `None`.
+pub shareable service Source default NoSource {
+    fn next(name: str) -> Option<Vec<u8>> fails { Error } {
+        fail Error { code: .BadOptionValue, message: "No layer for axo.Source gives \"$name\"" }
+    }
+}
+pub layer NoSource: Source {}
 
 /// Any value that has `std.Json` as a JSON value, for `params` or a body.
 pub fn json<T: std.Json>(value: T) -> std.json.Value {
@@ -62,6 +97,9 @@ pub fn Response.json<T: std.Json>(r: Response) -> T fails { Error } {
         e => fail Error { code: .BadResponse, message: "$e", response: .Some(r.clone()) },
     }
 }
+
+/// The body as a stream, for a response made with `response_type: .Stream`.
+pub fn Response.stream(r: Response) -> Option<Stream> { if r.data is .Stream(s) { .Some(s) } else { .None } }
 
 /// The body as text; JSON is written out again.
 pub fn Response.text(r: Response) -> str {

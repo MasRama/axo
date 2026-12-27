@@ -6,6 +6,8 @@ pub struct Part {
     pub data: Vec<u8>,
     pub filename: Option<str> = .None,
     pub content_type: Option<str> = .None,
+    /// Where the content is on disk. `data` is empty then.
+    pub path: Option<str> = .None,
 }
 
 /// Fields and files for a `multipart/form-data` body.
@@ -21,6 +23,18 @@ pub fn FormData.append(mut f: FormData, name: str, value: str) {
 
 pub fn FormData.append_file(mut f: FormData, name: str, filename: str, content_type: str, data: Vec<u8>) {
     f.parts.push(Part { name: name.clone(), data: data.clone(), filename: .Some(filename.clone()), content_type: .Some(content_type.clone()) })
+}
+
+/// Adds a file that is read from disk while the form is sent.
+pub fn FormData.append_path(mut f: FormData, name: str, filename: str, content_type: str, path: str) {
+    f.parts.push(Part { name: name.clone(), data: [], filename: .Some(filename.clone()), content_type: .Some(content_type.clone()), path: .Some(path.clone()) })
+}
+
+/// Nested values as form fields, named the way axios names them.
+pub fn to_form_data(value: std.json.Value, serializer: Serializer = Serializer {}) -> FormData fails { Error } {
+    let form = FormData.new()
+    for pair in flatten(value, serializer)? { form.parts.push(Part { name: pair.0.clone(), data: std.bytes.of_str(pair.1) }) }
+    form
 }
 
 pub fn FormData.parts(f: FormData) -> [Part] { f.parts.view_of() }
@@ -42,7 +56,10 @@ priv fn quote(name: str) -> str {
     name.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")
 }
 
-priv fn write_parts(f: FormData, boundary: str) -> Vec<u8> {
+priv enum Piece { Bytes { value: Vec<u8> }, File { path: str } }
+
+priv fn write_parts(f: FormData, boundary: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
     let out = std.bytes.Bytes.new()
     for part in f.parts {
         out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${quote(part.name)}\"")
@@ -50,11 +67,17 @@ priv fn write_parts(f: FormData, boundary: str) -> Vec<u8> {
         out.push_str("\r\n")
         if part.content_type is .Some(kind) { out.push_str("Content-Type: ${clean(kind)}\r\n") }
         out.push_str("\r\n")
+        if part.path is .Some(path) {
+            pieces.push(.Bytes(out.view_of().to_vec()))
+            pieces.push(.File(path.clone()))
+            out = std.bytes.Bytes.new()
+        }
         out.push_bytes(part.data)
         out.push_str("\r\n")
     }
     out.push_str("--$boundary--\r\n")
-    std.bytes.Bytes.into_vec(move out)
+    pieces.push(.Bytes(std.bytes.Bytes.into_vec(move out)))
+    pieces
 }
 
 /// Nested values as flat names and values, the way axios names them: `user[name]`, `ids[]`.
@@ -76,6 +99,18 @@ priv fn walk(value: std.json.Value, path: Vec<str>, depth: u64, options: Seriali
 
 priv fn field(key: str, value: std.json.Value, path: Vec<str>, depth: u64, options: Serializer, mut out: Vec<(str, str)>) -> () fails { Error } {
     if value.is_null() { return }
+    if options.visitor is .Some(visit) {
+        match visit(value, key, path) {
+            .Default => {},
+            .Skip => return,
+            .Into => {
+                let below = path.clone()
+                below.push(key.clone())
+                return walk(value, below, depth + 1, options, mut out)?
+            },
+            .Write(pairs) => { for pair in pairs { out.push((pair.0.clone(), pair.1.clone())) }; return },
+        }
+    }
     let nested = value.is_object() || value.is_array()
     if nested && path.is_empty() {
         if key.ends_with("{}") {

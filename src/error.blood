@@ -24,8 +24,46 @@ pub enum Code {
     NotFound,
     /// The body is not what its `Content-Encoding` says.
     Decompress,
-    /// The server's certificate was refused, or TLS failed in another way.
+    /// A header name with characters no name may have.
+    BadToken,
+    /// An option has a value that makes no sense.
+    BadOption,
+    BadOptionValue,
+    /// Two options that do not work together.
+    NotSupported,
+    /// The host or its network cannot be reached.
+    Unreachable,
+    NetUnreachable,
+    /// The connection was closed while something was being sent.
+    BrokenPipe,
+    /// A file or socket that is not there, or that may not be opened.
+    NoEntry,
+    Denied,
+    CertExpired,
+    CertNotYetValid,
+    /// The certificate does not lead to an authority that is trusted.
+    CertUnknown,
+    /// The certificate is for another host.
+    CertName,
+    /// The server's certificate was refused for another reason, or TLS failed in another way.
     Tls,
+    /// What came back is not HTTP. Node's parser has a code for each reason.
+    BadConstant,
+    BadStatus,
+    BadLine,
+    BadHeader,
+    BadLength,
+    BadEncoding,
+    BadChunk,
+    HeaderOverflow,
+    /// HTTP/2: the connection could not be made, so the request was never sent.
+    StreamCanceled,
+    /// HTTP/2: the server gave up on the request.
+    StreamFailed,
+    /// HTTP/2: a header that only HTTP/1 has, such as `Connection`.
+    BadConnectionHeader,
+    /// HTTP/2: what came back is something else.
+    Http2,
     /// Any other failure of the connection.
     Network,
 }
@@ -46,7 +84,32 @@ pub fn Code.text(c: Code) -> str {
         .ConnRefused => "ECONNREFUSED",
         .ConnReset => "ECONNRESET",
         .NotFound => "ENOTFOUND",
-        .Tls => "ERR_TLS",
+        .BadToken => "ERR_INVALID_HTTP_TOKEN",
+        .BadOption => "ERR_BAD_OPTION",
+        .BadOptionValue => "ERR_BAD_OPTION_VALUE",
+        .NotSupported => "ERR_NOT_SUPPORT",
+        .Unreachable => "EHOSTUNREACH",
+        .NetUnreachable => "ENETUNREACH",
+        .BrokenPipe => "EPIPE",
+        .NoEntry => "ENOENT",
+        .Denied => "EACCES",
+        .CertExpired => "CERT_HAS_EXPIRED",
+        .CertNotYetValid => "CERT_NOT_YET_VALID",
+        .CertUnknown => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        .CertName => "ERR_TLS_CERT_ALTNAME_INVALID",
+        .Tls => "EPROTO",
+        .BadConstant => "HPE_INVALID_CONSTANT",
+        .BadStatus => "HPE_INVALID_STATUS",
+        .BadLine => "HPE_CR_EXPECTED",
+        .BadHeader => "HPE_INVALID_HEADER_TOKEN",
+        .BadLength => "HPE_INVALID_CONTENT_LENGTH",
+        .BadEncoding => "HPE_INVALID_TRANSFER_ENCODING",
+        .BadChunk => "HPE_INVALID_CHUNK_SIZE",
+        .HeaderOverflow => "HPE_HEADER_OVERFLOW",
+        .StreamCanceled => "ERR_HTTP2_STREAM_CANCEL",
+        .StreamFailed => "ERR_HTTP2_STREAM_ERROR",
+        .BadConnectionHeader => "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
+        .Http2 => "ERR_HTTP2_ERROR",
         .Network => "ERR_NETWORK",
     }
 }
@@ -58,6 +121,8 @@ pub struct Error {
     pub code: Code,
     pub message: str,
     pub response: Option<Response> = .None,
+    /// The config of the request, once it was on its way.
+    pub config: Option<Config> = .None,
 }
 
 /// The status of the response, if there was one.

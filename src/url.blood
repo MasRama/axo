@@ -92,7 +92,8 @@ pub fn build_url(url: str, params: std.json.Value, options: Serializer = Seriali
 priv fn write_query(params: std.json.Value, options: Serializer) -> str fails { Error } {
     if options.serialize is .Some(write) { return write(params).clone() }
     let parts: Vec<str> = []
-    for pair in flatten(params, options)? { parts.push("${encode(pair.0)}=${encode(pair.1)}") }
+    let escaped = options.encode ?? encode
+    for pair in flatten(params, options)? { parts.push("${escaped(pair.0)}=${escaped(pair.1)}") }
     std.text.join(parts, "&")
 }
 
@@ -114,8 +115,18 @@ priv fn uri(config: Config) -> str fails { Error } {
 }
 
 /// An address ready for the wire: what URL parsers in browsers and Node escape is escaped, `.` and
-/// `..` are resolved, the fragment is dropped and the user info is split off.
-priv struct Target { url: str, auth: Option<Auth> }
+/// `..` are resolved, the fragment is dropped and the user info is split off. `path` holds the query.
+priv struct Target { scheme: str, host: str, port: u16, path: str, auth: Option<Auth> = .None }
+
+/// Host and port, without a port that goes without saying.
+fn Target.authority(t: Target) -> str {
+    let host = if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }
+    if t.port == default_port(t.scheme) { host } else { "$host:${t.port}" }
+}
+fn Target.origin(t: Target) -> str { "${t.scheme}://${Target.authority(t)}" }
+fn Target.href(t: Target) -> str { "${Target.origin(t)}${t.path}" }
+
+priv fn default_port(scheme: str) -> u16 { if scheme == "https" { 443 } else { 80 } }
 
 /// `query` is what `params` came to. It is added after `url` was escaped, so it is not escaped twice.
 priv fn target(url: str, query: str = "") -> Target fails { Error } {
@@ -130,30 +141,57 @@ priv fn target(url: str, query: str = "") -> Target fails { Error } {
     let from = scheme_end + 3
     let cut = from
     while cut < end && text.byte(cut) != '/' && text.byte(cut) != '?' && text.byte(cut) != '\\' { cut += 1 }
-    let host = text[from..cut].clone()
+    let place = text[from..cut].clone()
     let auth: Option<Auth> = .None
-    match try std.text.rsplit_once(host, "@") {
+    match try std.text.rsplit_once(place, "@") {
         .Ok(halves) => {
             let user = halves.before.clone()
             let password = ""
             let at = user.find(":") ?? user.len()
             if at < user.len() { password = user[at + 1..user.len()].clone(); user = user[0..at].clone() }
-            auth = .Some(Auth { username: unescape(user), password: unescape(password) })
-            host = halves.after.clone()
+            if !user.is_empty() || !password.is_empty() { auth = .Some(Auth { username: unescape(user), password: unescape(password) }) }
+            place = halves.after.clone()
         },
         .Err(_) => {},
     }
-    let query_at = cut
-    while query_at < end && text.byte(query_at) != '?' { query_at += 1 }
-    let path = escape(text[cut..query_at].clone().replace("\\", "/"), "\"<>`{}^")
-    let own = escape(text[query_at..end].clone(), "\"<>'")
-    // Axios sends the characters below as they are. No address may hold them, and the transport refuses them.
-    let rest = escape(add_query("${dots(path)}$own", query), "\"<>\\^`{|}[]")
-    let clean = "$scheme://${std.text.lower(host)}$rest"
-    match try http.parse_url(clean) {
-        .Ok(_) => Target { url: clean, auth },
+    // The library reads names in other alphabets, and numbers that are not written out in full.
+    let host = ""
+    let port = default_port(scheme)
+    match try std.url.parse("$scheme://$place/") {
+        .Ok(u) => {
+            host = u.host.clone()
+            port = u.port ?? port
+        },
         .Err(_) => fail bad,
     }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail bad }
+    let query_at = cut
+    while query_at < end && text.byte(query_at) != '?' { query_at += 1 }
+    let path = dots(escape(text[cut..query_at].clone().replace("\\", "/"), "\"<>^`{}"))
+    let own = escape(text[query_at..end].clone(), "\"<>'")
+    Target { scheme, host, port, path: escape(add_query("$path$own", query), ""), auth }
+}
+
+/// The address `location` means to a response from `from`.
+priv fn resolve(from: Target, location: str) -> str {
+    let to = location.trim()
+    let colon = to.find(":") ?? 0
+    if colon > 0 && std.text.is_ascii_alpha(to.byte(0)) {
+        let scheme = true
+        for i in 0..colon {
+            let b = to.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { scheme = false }
+        }
+        if scheme { return to.clone() }
+    }
+    if to.starts_with("//") { return "${from.scheme}:$to" }
+    if to.starts_with("/") { return "${Target.origin(from)}$to" }
+    let end = from.path.find("?") ?? from.path.len()
+    if to.is_empty() || to.starts_with("#") { return Target.href(from) }
+    if to.starts_with("?") { return "${Target.origin(from)}${from.path[0..end]}$to" }
+    while end > 0 && from.path.byte(end - 1) != '/' { end -= 1 }
+    "${Target.origin(from)}${from.path[0..end]}$to"
 }
 
 priv fn unescape(s: str) -> str {

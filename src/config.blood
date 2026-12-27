@@ -24,13 +24,42 @@ pub struct Serializer {
     pub meta_tokens: bool = true,
     /// Values nested deeper than this are refused.
     pub max_depth: u64 = 100,
+    /// Escapes a name or a value of a query string.
+    pub encode: Option<fn(str) -> str> = .None,
+    /// Decides about each value below the top, given with its key and the keys above it.
+    pub visitor: Option<fn(std.json.Value, str, Vec<str>) -> Visit> = .None,
     /// Writes the whole query string itself.
     pub serialize: Option<fn(std.json.Value) -> str> = .None,
 }
 
+/// What a `visitor` wants done with a value.
+pub enum Visit {
+    /// What happens without a visitor.
+    Default,
+    /// Look at each member of it.
+    Into,
+    Skip,
+    /// Add these names and values instead.
+    Write { pairs: Vec<(str, str)> },
+}
+
 /// What the body of a response is turned into.
 @derive(Copy, Eq, Show)
-pub enum ResponseType { Json, Text, Bytes }
+pub enum ResponseType {
+    Json,
+    Text,
+    Bytes,
+    /// Hand the response over as soon as its headers are there. Its `data` is a [[Stream]].
+    Stream,
+}
+
+/// How the bytes of a response become text.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Latin1, Ascii, Utf16le, Base64, Base64url, Hex }
+
+/// Which addresses of a host to connect to.
+@derive(Copy, Eq, Show)
+pub enum Family { V4, V6 }
 
 /// The switches axios groups under `transitional`.
 @derive(Copy)
@@ -43,12 +72,29 @@ pub struct Transitional {
     pub clarify_timeout_error: bool = false,
     /// Run request interceptors last added first.
     pub legacy_interceptor_req_res_ordering: bool = true,
+    /// Tell servers that zstd is welcome too. It is read either way.
+    pub advertise_zstd_accept_encoding: bool = false,
+}
+
+/// A redirect that is about to be followed. `before_redirect` may change `headers`.
+pub struct Redirect {
+    /// The response that asked for it.
+    pub status: u16,
+    pub response_headers: Headers,
+    /// The address that answered.
+    pub from: str,
+    /// Where the next request goes, how, and with what headers.
+    pub url: str,
+    pub method: http.Method,
+    pub headers: Headers,
 }
 
 /// Everything about a request. A field left out takes the value from the instance, then the default.
 pub struct Config {
     pub url: Option<str> = .None,
     pub method: Option<http.Method> = .None,
+    /// A method that `http.Method` does not have, such as `PROPFIND`. It is sent instead of `method`.
+    pub method_name: Option<str> = .None,
     pub base_url: Option<str> = .None,
     /// Use `url` as it is when it is absolute, even with a `base_url`. Default `true`.
     pub allow_absolute_urls: Option<bool> = .None,
@@ -57,6 +103,9 @@ pub struct Config {
     pub form_serializer: Option<Serializer> = .None,
     pub data: Data = .Empty,
     pub headers: Headers = Headers.new(),
+    /// Headers for one method only, such as `[(.Post, axo.headers([("X-Kind", "new")]))]`. Those in
+    /// `headers` win over them.
+    pub method_headers: Vec<(http.Method, Headers)> = [],
     pub auth: Option<Auth> = .None,
     /// Milliseconds; `0`, the default, waits forever.
     pub timeout: Option<u64> = .None,
@@ -66,6 +115,8 @@ pub struct Config {
     pub validate_status: Option<fn(u16) -> bool> = .None,
     /// Default 21. `0` returns the redirect itself.
     pub max_redirects: Option<u64> = .None,
+    /// Called before each redirect is followed. Fail to stop there.
+    pub before_redirect: Option<fn(mut Redirect) -> Result<(), Error>> = .None,
     /// Extra headers to drop when a redirect leaves the origin.
     pub sensitive_headers: Option<Vec<str>> = .None,
     /// Bytes allowed in a response after decompression. Default: no limit.
@@ -74,6 +125,38 @@ pub struct Config {
     pub max_body_length: Option<u64> = .None,
     /// Decompress the response. Default `true`.
     pub decompress: Option<bool> = .None,
+    /// Text encoding of the response. Default UTF-8.
+    pub response_encoding: Option<Encoding> = .None,
+    /// Limits the speed.
+    pub max_rate: Option<MaxRate> = .None,
+    /// The proxy to use. Default: what `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` say.
+    pub proxy: Option<Proxy> = .None,
+    /// Connect to this Unix socket instead of the host of the address.
+    pub socket_path: Option<str> = .None,
+    /// The only values `socket_path` may have. Default: any.
+    pub allowed_socket_paths: Option<Vec<str>> = .None,
+    /// `1`, the default, or `2`. HTTP/2 follows no redirects and goes through no proxy, as in axios.
+    pub http_version: Option<u8> = .None,
+    pub http2_options: Option<Http2> = .None,
+    pub family: Option<Family> = .None,
+    /// Gives the addresses of a host, instead of the resolver of the system.
+    pub lookup: Option<fn(str) -> Vec<str>> = .None,
+    /// Certificates to trust instead of those of the system, as PEM. `httpsAgent: { ca }` in axios.
+    pub ca: Option<str> = .None,
+    /// The name the certificate must be for, instead of the host of the address. `httpsAgent: { servername }`
+    /// in axios.
+    pub server_name: Option<str> = .None,
+    /// Stops the request when its [[AbortController]] says so.
+    pub signal: Option<Signal> = .None,
+    /// Accept responses that break the rules of HTTP in ways old servers do.
+    pub insecure_http_parser: Option<bool> = .None,
+    /// Changes each value of a JSON response, given with its key and from the inside out, like the
+    /// reviver of `JSON.parse`. `None` drops it.
+    pub parse_reviver: Option<fn(str, std.json.Value) -> Option<std.json.Value>> = .None,
+    /// Keys whose values [[Error.to_json]] hides, in any case and at any depth.
+    pub redact: Option<Vec<str>> = .None,
+    /// Put the response in [[Error.to_json]] as well.
+    pub serialize_error_response: Option<bool> = .None,
     pub transitional: Option<Transitional> = .None,
     /// Replaces the step that turns `data` into a body.
     pub transform_request: Option<Vec<fn(move Data, mut Headers) -> Data>> = .None,
@@ -88,9 +171,12 @@ priv fn pick<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if b.is_so
 pub fn Config.merge(defaults: Config, request: Config) -> Config {
     let headers = defaults.headers.clone()
     headers.extend(request.headers)
+    let method_headers = defaults.method_headers.clone()
+    method_headers.append_cloned(request.method_headers)
     Config {
         url: request.url.clone(),
         method: request.method,
+        method_name: request.method_name.clone(),
         base_url: pick(defaults.base_url, request.base_url),
         allow_absolute_urls: pick(defaults.allow_absolute_urls, request.allow_absolute_urls),
         params: merge_params(defaults.params, request.params),
@@ -98,6 +184,7 @@ pub fn Config.merge(defaults: Config, request: Config) -> Config {
         form_serializer: pick(defaults.form_serializer, request.form_serializer),
         data: request.data.clone(),
         headers,
+        method_headers,
         auth: pick(defaults.auth, request.auth),
         timeout: pick(defaults.timeout, request.timeout),
         timeout_error_message: pick(defaults.timeout_error_message, request.timeout_error_message),
@@ -108,6 +195,23 @@ pub fn Config.merge(defaults: Config, request: Config) -> Config {
         max_content_length: pick(defaults.max_content_length, request.max_content_length),
         max_body_length: pick(defaults.max_body_length, request.max_body_length),
         decompress: pick(defaults.decompress, request.decompress),
+        before_redirect: pick(defaults.before_redirect, request.before_redirect),
+        response_encoding: pick(defaults.response_encoding, request.response_encoding),
+        max_rate: pick(defaults.max_rate, request.max_rate),
+        proxy: pick(defaults.proxy, request.proxy),
+        socket_path: pick(defaults.socket_path, request.socket_path),
+        allowed_socket_paths: pick(defaults.allowed_socket_paths, request.allowed_socket_paths),
+        http_version: pick(defaults.http_version, request.http_version),
+        http2_options: pick(defaults.http2_options, request.http2_options),
+        family: pick(defaults.family, request.family),
+        lookup: pick(defaults.lookup, request.lookup),
+        ca: pick(defaults.ca, request.ca),
+        server_name: pick(defaults.server_name, request.server_name),
+        signal: pick(defaults.signal, request.signal),
+        insecure_http_parser: pick(defaults.insecure_http_parser, request.insecure_http_parser),
+        parse_reviver: pick(defaults.parse_reviver, request.parse_reviver),
+        redact: pick(defaults.redact, request.redact),
+        serialize_error_response: pick(defaults.serialize_error_response, request.serialize_error_response),
         transitional: pick(defaults.transitional, request.transitional),
         transform_request: pick(defaults.transform_request, request.transform_request),
         transform_response: pick(defaults.transform_response, request.transform_response),

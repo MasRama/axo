@@ -1,0 +1,710 @@
+/// One request from its config to its answer: proxies, connections, redirects.
+namespace axo
+
+priv const NO_LIMIT: u64 = 1 << 40;
+
+/// What stays the same from one redirect to the next.
+priv struct Trip {
+    config: Config,
+    /// The time by which the headers of the final answer must be there.
+    limit: Limit,
+    proxy: Option<ProxyServer> = .None,
+    /// The body came as a stream, so its length is not told, even when it is known by now.
+    streamed: bool = false,
+    /// The written form, if the body is one.
+    pieces: Vec<Piece> = [],
+}
+
+priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, Variables, UnixSockets, Events, Source, Aborts,
+    } fails { Error } {
+    if config.signal is .Some(s) && Aborts.is_aborted(s) { fail Error { code: .Canceled, message: "canceled" } }
+    let version = config.http_version ?? 1
+    if version != 1 && version != 2 { fail Error { code: .BadOptionValue, message: "Unsupported protocol version '$version'" } }
+    let path = full_path(config)?
+    if std.text.lower(path[0..std.num.min(5, path.len())].clone()) == "data:" { return data_answer(path, config)? }
+    if config.socket_path.is_some() {
+        check_socket(config)?
+        if !is_absolute_url(path) { path = combine_urls("http://localhost", path) }
+    }
+
+    let start = std.sys.Clock.now()
+    let method = config.method ?? .Get
+    let headers = config.headers.clone()
+    let data = config.data.clone()
+    if data is .Text(text) { data = .Bytes(std.bytes.of_str(text)) }
+    if data is .Json(_) || data is .Search(_) { fail wrong_data() }
+    let wanted = target(path, "")?
+    let size = match data { .Bytes(b) => b.len(), _ => 0 }
+    if data is .File(file) {
+        size = match try std.sys.Fs.stat(file) { .Ok(s) => s.len, .Err(e) => fail explain(.Dial(e), Rules.of(config), .None) }
+        if size > 0 { headers.set("Content-Type", "application/octet-stream") }
+        headers.set("Content-Length", "$size")
+    }
+    let pieces: Vec<Piece> = []
+    if data is .Form(form) {
+        // Nobody can put this boundary in a file beforehand.
+        let boundary = match try std.sys.Random.bytes(16) { .Ok(b) => "axo-${std.text.to_hex(b)}", .Err(_) => fail Error { code: .Network, message: "no random bytes" } }
+        pieces = write_parts(form, boundary)
+        for piece in pieces {
+            size += match piece {
+                .Bytes(b) => b.len(),
+                .File(path) => match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(e) => fail explain(.Dial(e), Rules.of(config), .None) },
+            }
+        }
+        headers.set("Content-Type", "multipart/form-data; boundary=$boundary")
+        headers.set("Content-Length", "$size")
+    }
+    if config.max_body_length is .Some(max) && size > max { fail body_too_long() }
+    headers.set_default("User-Agent", "axo/$VERSION")
+    let auth = if config.auth.is_some() { config.auth.clone() } else { wanted.auth.clone() }
+    if auth.is_some() { let _ = headers.delete("Authorization") }
+    let query = match config.params {
+        .Some(params) => try { write_query(params, config.params_serializer ?? Serializer {})? } catch {
+            e => fail Error { code: .BadRequest, message: e.message.clone() },
+        },
+        .None => "",
+    }
+    let now = target(path, query)?
+    let zstd = (config.transitional ?? Transitional {}).advertise_zstd_accept_encoding
+    headers.set_default("Accept-Encoding", if zstd { "gzip, compress, deflate, br, zstd" } else { "gzip, compress, deflate, br" })
+
+    let first = Target.origin(now)
+    let ms = config.timeout ?? 0
+    let trip = Trip { config: config.clone(), limit: Limit { until: if ms > 0 { .Some(start + ms * 1_000_000) } else { .None }, signal: config.signal } }
+    trip.pieces = pieces
+    trip.streamed = data is .Stream(_) || data is .Source(_)
+    let h2 = uses_http2(config)
+    let max_hops = if h2 { 0 } else { config.max_redirects ?? 21 }
+    check_headers(headers)?
+    if h2 { check_http2(config, headers)? }
+    if config.socket_path.is_some() {
+        // The host of the address means nothing here. These are the names Node and follow-redirects send.
+        now.host = if max_hops > 0 { "::1" } else { "localhost" }
+        now.port = default_port(now.scheme)
+    }
+    let hops: u64 = 0
+    loop {
+        let sending = headers.clone()
+        if auth is .Some(a) && Target.origin(now) == first { sending.set("Authorization", basic(a)) }
+        trip.proxy = if h2 || config.socket_path.is_some() { .None } else { proxy_for(now, config)? }
+        let kept: Vec<u8> = []
+        let reached = match try exchange(pool, trip, now, method, sending, data, max_hops > 0, mut kept) {
+            .Ok(r) => r,
+            .Err(e) => fail if h2 { no_stream(e, Rules.of(config)) } else { explain(e, Rules.of(config), .None) },
+        }
+        let Reached { sock, head, key } = move reached
+        if data is .Stream(_) || data is .Source(_) { data = .Bytes(kept) }
+
+        let location = head.headers.get("location") ?? ""
+        if max_hops > 0 && head.status >= 300 && head.status < 400 && !location.is_empty() {
+            Sock.close(move sock)
+            hops += 1
+            if hops > max_hops { fail Error { code: .TooManyRedirects, message: "Maximum number of redirects exceeded" } }
+            let from = now.clone()
+            if (head.status == 301 || head.status == 302) && method is .Post || head.status == 303 && !(method is .Get | .Head) {
+                method = .Get
+                data = .Empty
+                drop_headers(mut headers, "content-")
+            }
+            now = redirect(from, head, method, mut headers, config)?
+            continue
+        }
+        let link = Link { url: Target.href(now), start, key }
+        return receive(pool, move sock, move head, method, link, config)?
+    }
+}
+
+/// A connection on which the head of an answer was read. It is kept under the name `key`, unless that is empty.
+priv struct Reached { sock: Sock, head: Head, key: str }
+
+/// Sends the request on a kept connection or a new one.
+priv fn exchange(
+    pool: std.sync.Mutex<Pool>, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: Vec<u8>,
+) -> Reached
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, Variables, UnixSockets, Events, Source, Aborts,
+    } fails { Fault } {
+    let key = route_key(trip, to)
+    let again = !(method is .Post | .Patch | .Connect) && !(data is .Stream(_) || data is .Source(_))
+    let most = if uses_http2(trip.config) { (trip.config.http2_options ?? Http2 {}).session_timeout * 1_000_000 } else { IDLE_NS }
+    match move (take_idle(pool, key, most)) {
+        .Some(sock) => match try round(pool, mut sock, trip, to, method, headers, data, replay, mut kept) {
+            .Ok(head) => return Reached { sock, head, key },
+            .Err(e) => {
+                let why = e.clone()
+                Sock.close(move sock)
+                // The server closed the kept connection just as it was used again.
+                if !again || !is_gone(why) { fail why }
+            },
+        },
+        .None => {},
+    }
+    let sock = connect(pool, trip, to)?
+    if trip.proxy is .Some(server) && to.scheme == "https" {
+        let (inner, refusal) = tunnel(pool, move sock, server, trip, to)?
+        sock = inner
+        // The answer of a proxy that does not let the request through stands for the answer to it.
+        if refusal is .Some(head) { return Reached { sock, head: head.clone(), key: "" } }
+    }
+    match try round(pool, mut sock, trip, to, method, headers, data, replay, mut kept) {
+        .Ok(head) => Reached { sock, head, key },
+        .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
+    }
+}
+
+priv fn is_gone(f: Fault) -> bool {
+    match f {
+        .Hangup => true,
+        .Io(e) => match e.kind { .BrokenPipe => true, .Other(code) => code == std.os.ECONNRESET, _ => false },
+        .Tls(e) => e is .Truncated(_) || e is .Io(_),
+        _ => false,
+    }
+}
+
+/// Everything that decides whether two requests may share a connection.
+priv fn route_key(trip: Trip, to: Target) -> str {
+    let c = trip.config
+    let via = match trip.proxy {
+        .Some(p) => "${p.protocol}://${p.host}:${p.port ?? 0}#${match p.auth { .Some(a) => basic(a), .None => "" }}",
+        .None => c.socket_path ?? "",
+    }
+    let family = match c.family { .Some(.V4) => "4", .Some(.V6) => "6", .None => "" }
+    let own = if c.lookup.is_some() { "own" } else { "" }
+    let version = if uses_http2(c) { "h2" } else { "h1" }
+    "$version ${Target.origin(to)} $via $family $own ${c.server_name ?? ""} ${c.ca ?? ""}"
+}
+
+/// Opens a connection to the server, to its Unix socket or to the proxy in front of it.
+priv fn connect(pool: std.sync.Mutex<Pool>, trip: Trip, to: Target) -> Sock
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, UnixSockets, Aborts } fails { Fault } {
+    let config = trip.config
+    if config.socket_path is .Some(path) {
+        let fd = try { UnixSockets.connect(path)? } catch {
+            e => fail if e.kind is .Invalid {
+                Fault.Given(Error { code: .NotSupported, message: "socket_path needs a layer for axo.UnixSockets" })
+            } else { dial_fault(e, path) },
+        }
+        let sock = Sock.wrap(move fd)?
+        return if to.scheme == "https" { secure_for(pool, move sock, to.host, trip)? } else { sock }
+    }
+    if trip.proxy is .Some(server) {
+        let secure = server.protocol.starts_with("https")
+        let host = plain_brackets(server.host)
+        let sock = Sock.dial(addresses(host, config)?, server.port ?? default_port(if secure { "https" } else { "http" }), trip.limit)?
+        return if secure { Sock.secure(move sock, host, trusted(pool, config)?, false, trip.limit)? } else { sock }
+    }
+    let sock = Sock.dial(addresses(to.host, config)?, to.port, trip.limit)?
+    if to.scheme == "https" { secure_for(pool, move sock, to.host, trip)? } else { sock }
+}
+
+/// TLS with the server itself, agreeing on HTTP/2 when the request asks for it.
+priv fn secure_for(pool: std.sync.Mutex<Pool>, move sock: Sock, host: str, trip: Trip) -> Sock
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Aborts } fails { Fault } {
+    let h2 = uses_http2(trip.config)
+    let roots = match try trusted(pool, trip.config) {
+        .Ok(r) => r,
+        .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
+    }
+    let safe = Sock.secure(move sock, trip.config.server_name ?? host, roots, h2, trip.limit)?
+    if h2 && !safe.h2 {
+        Sock.close(move safe)
+        fail .Given(Error { code: .StreamCanceled, message: "The pending stream has been canceled (caused by: h2 is not supported)" })
+    }
+    safe
+}
+
+priv fn plain_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+priv fn addresses(host: str, config: Config) -> Vec<str> needs { http.HostLookup } fails { Fault } {
+    let found: Vec<str> = []
+    if !address_bytes(host).is_empty() { found = [host.clone()] }
+    else if config.lookup is .Some(look) { found = look(host).clone() }
+    else {
+        found = match try http.HostLookup.resolve(host) { .Ok(all) => all.clone(), .Err(_) => fail .NoAddress(host.clone()) }
+    }
+    let out: Vec<str> = []
+    for ip in found {
+        let wanted = match config.family { .Some(.V4) => !ip.contains(":"), .Some(.V6) => ip.contains(":"), .None => true }
+        if wanted { out.push(ip.clone()) }
+    }
+    if out.is_empty() { fail .NoAddress(host.clone()) }
+    out
+}
+
+/// The certificates to trust. Those of the system are read once.
+priv fn trusted(pool: std.sync.Mutex<Pool>, config: Config) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Fault } {
+    if config.ca is .Some(pem) {
+        return match try tls.TrustStore.from_pem(pem) { .Ok(store) => store, .Err(e) => fail .Tls(e) }
+    }
+    let known: Option<tls.TrustStore> = pool.with { mut p => p.roots.clone() }
+    if known is .Some(store) { return store.clone() }
+    let store = match try tls.TrustStore.system() { .Ok(s) => s, .Err(e) => fail .Tls(e) }
+    pool.with { mut p => p.roots = .Some(store.clone()) }
+    store
+}
+
+/// Asks a proxy for a way through to `to`. Gives its answer back when it says no.
+priv fn tunnel(pool: std.sync.Mutex<Pool>, move sock: Sock, server: ProxyServer, trip: Trip, to: Target) -> (Sock, Option<Head>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Aborts } fails { Fault } {
+    let place = "${if to.host.contains(":") { "[${to.host}]" } else { to.host.clone() }}:${to.port}"
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("CONNECT $place HTTP/1.1\r\nHost: $place\r\n")
+    if server.auth is .Some(a) { ask.push_str("Proxy-Authorization: ${basic(a)}\r\n") }
+    ask.push_str("Proxy-Connection: keep-alive\r\n\r\n")
+    let answer: Result<Head, Fault> = match try Sock.write(mut sock, ask, trip.limit) {
+        .Ok(_) => try read_head(mut sock, .Connect, false, trip.limit),
+        .Err(e) => .Err(e.clone()),
+    }
+    match move answer {
+        .Ok(head) if head.status == 200 => {
+            (secure_for(pool, move sock, to.host, trip)?, .None)
+        },
+        .Ok(head) => (sock, .Some(head)),
+        .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
+    }
+}
+
+/// Sends one request on an open connection and reads the head of the answer.
+priv fn round(
+    pool: std.sync.Mutex<Pool>, mut sock: Sock, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: Vec<u8>,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Source, Aborts } fails { Fault } {
+    if uses_http2(trip.config) {
+        let length: Option<u64> = match data {
+            .Empty => .None,
+            .Bytes(b) if !trip.streamed || headers.has("Content-Length") => .Some(b.len()),
+            _ => match headers.get("Content-Length") { .Some(text) => whole_number(text), .None => .None },
+        }
+        Sock.open_stream(mut sock, to, verb(trip.config, method), headers, length, data is .Empty, trip.limit)?
+        if !(data is .Empty) { send_all(pool, mut sock, std.bytes.Bytes.new(), data, false, length, to, trip, replay, mut kept)? }
+        return Sock.hear_head(mut sock, trip.limit)?
+    }
+    let plain_proxy = trip.proxy.is_some() && to.scheme == "http"
+    let head = std.bytes.Bytes.new()
+    head.push_str("${verb(trip.config, method)} ${if plain_proxy { Target.href(to) } else { to.path.clone() }} HTTP/1.1\r\n")
+    if !headers.has("Host") { head.push_str("Host: ${Target.authority(to)}\r\n") }
+    if plain_proxy && trip.proxy is .Some(server) && server.auth is .Some(a) { head.push_str("Proxy-Authorization: ${basic(a)}\r\n") }
+
+    // The length of a body in memory is what it is. That of a stream is known only to the caller.
+    let length: Option<u64> = match data {
+        .Empty => if method is .Get | .Head | .Delete | .Options { .None } else { .Some(0) },
+        .Bytes(b) if !trip.streamed || headers.has("Content-Length") => .Some(b.len()),
+        _ => match headers.get("Content-Length") { .Some(text) => whole_number(text), .None => .None },
+    }
+    let chunked = length.is_none() && !(data is .Empty)
+    for h in headers.entries() {
+        let name = std.text.lower(h.name)
+        if h.disabled || name is "content-length" | "transfer-encoding" { continue }
+        if plain_proxy && name == "proxy-authorization" && trip.proxy is .Some(server) && server.auth.is_some() { continue }
+        write_header(h, mut head)
+    }
+    if length is .Some(n) { head.push_str("Content-Length: $n\r\n") }
+    if chunked { head.push_str("Transfer-Encoding: chunked\r\n") }
+    // axios opens a tunnel for one request at a time.
+    let tunnelled = trip.proxy.is_some() && !plain_proxy
+    if !headers.has("Connection") { head.push_str("Connection: ${if tunnelled { "close" } else { "keep-alive" }}\r\n") }
+    head.push_str("\r\n")
+
+    let sent = try send_all(pool, mut sock, head, data, chunked, length, to, trip, replay, mut kept)
+    if sent is .Err(e) {
+        // A server may answer and close before it has read everything.
+        if !is_gone(e) || sock.rx.len() == 0 { fail e.clone() }
+    }
+    let reply = read_head(mut sock, method, trip.config.insecure_http_parser ?? false, trip.limit)?
+    if sent is .Err(_) { reply.keep = false }
+    if tunnelled || std.text.lower(headers.get("Connection") ?? "").contains("close") { reply.keep = false }
+    reply
+}
+
+/// The method as it is sent.
+priv fn verb(config: Config, method: http.Method) -> str {
+    if method is .Query && config.method_name is .Some(name) { std.text.upper(name) } else { method.name() }
+}
+
+priv fn check_headers(headers: Headers) fails { Error } {
+    for h in headers.entries() {
+        let name: [u8] = h.name
+        for b in name {
+            if !is_token(b) { fail Error { code: .BadToken, message: "Header name must be a valid HTTP token [\"${h.name}\"]" } }
+        }
+    }
+}
+
+/// Writes `h` the way Node does: a line for each value, in latin-1. Other characters are left out.
+priv fn write_header(h: Header, mut out: std.bytes.Bytes) {
+    let name: [u8] = h.name
+    for value in h.values {
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(wire_value(value))
+        out.push_str("\r\n")
+    }
+}
+
+priv fn wire_value(value: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in value.chars() {
+        if c == 9 || c >= 32 && c < 127 || c >= 128 && c < 256 { out.push(c.to_u8()) }
+    }
+    out
+}
+
+/// The body on its way out.
+priv struct Upload {
+    chunked: bool,
+    /// Sent as a stream of HTTP/2.
+    h2: bool,
+    length: Option<u64>,
+    /// Bytes that may be sent before `max_body_length` is broken.
+    max: u64,
+    sent: u64 = 0,
+    replay: bool,
+    meter: Meter,
+    pace: Pace,
+    limit: Limit,
+}
+
+priv fn send_all(
+    pool: std.sync.Mutex<Pool>, mut sock: Sock, head: std.bytes.Bytes, data: Data, chunked: bool, length: Option<u64>, to: Target, trip: Trip, replay: bool, mut kept: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Source, Aborts } fails { Fault } {
+    let config = trip.config
+    let up = Upload {
+        chunked, h2: sock.talk.is_some(), length, max: config.max_body_length ?? NO_LIMIT, replay,
+        meter: Meter { url: Target.href(to), upload: true, total: length },
+        pace: Pace { rate: (config.max_rate ?? MaxRate {}).upload },
+        limit: trip.limit,
+    }
+    match data {
+        .Bytes(bytes) => {
+            // A small body goes out together with the head.
+            if !chunked && !up.h2 && head.len() + bytes.len() <= READ_CHUNK && up.pace.rate == 0 {
+                let whole = std.bytes.Bytes.new()
+                whole.push_bytes(head.view_of())
+                whole.push_bytes(bytes)
+                Sock.write(mut sock, whole, up.limit)?
+                if !bytes.is_empty() { pass(mut up.pace, mut up.meter, bytes.len(), up.limit)? }
+                up.sent = bytes.len()
+            } else {
+                Sock.write(mut sock, head, up.limit)?
+                send_bytes(bytes, mut up, mut sock)?
+            }
+        },
+        .File(path) => {
+            Sock.write(mut sock, head, up.limit)?
+            send_file(path, mut up, mut sock)?
+        },
+        .Form(_) => {
+            Sock.write(mut sock, head, up.limit)?
+            for piece in trip.pieces {
+                match piece {
+                    .File(path) => send_file(path, mut up, mut sock)?,
+                    .Bytes(bytes) => send_bytes(bytes, mut up, mut sock)?,
+                }
+            }
+        },
+        .Stream(_) | .Source(_) => {
+            Sock.write(mut sock, head, up.limit)?
+            loop {
+                let next: Result<Option<Vec<u8>>, Error> = match data {
+                    .Stream(s) => try read_stream(pool, s),
+                    .Source(name) => try Source.next(name),
+                    _ => .Ok(.None),
+                }
+                match next {
+                    .Ok(.Some(piece)) => {
+                        if up.replay { kept.append_cloned(piece) }
+                        Upload.piece(mut up, mut sock, piece)?
+                    },
+                    .Ok(.None) => break,
+                    .Err(e) => fail .Given(e.clone()),
+                }
+            }
+        },
+        _ => Sock.write(mut sock, head, up.limit)?,
+    }
+    if up.chunked {
+        let end = std.bytes.Bytes.new()
+        end.push_str("0\r\n\r\n")
+        Sock.write(mut sock, end, up.limit)?
+    }
+    if up.length is .Some(n) && n != up.sent { fail wrong_length() }
+    if up.h2 { Sock.speak(mut sock, [], true, up.limit)? }
+    if Meter.finish(mut up.meter, std.sys.Clock.now()) is .Some(event) { Events.progress(event) }
+}
+
+priv fn body_too_long() -> Error { Error { code: .BadRequest, message: "Request body larger than maxBodyLength limit" } }
+
+priv fn wrong_length() -> Fault {
+    .Given(Error { code: .BadRequest, message: "Request body's size does not match its Content-Length header" })
+}
+
+/// Small enough that a limit on the speed is felt evenly.
+priv fn piece_size(pace: Pace) -> u64 { if pace.rate == 0 { READ_CHUNK } else { std.num.min(READ_CHUNK, std.num.max(pace.rate / 2, 1)) } }
+
+priv fn send_bytes(bytes: [u8], mut up: Upload, mut sock: Sock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Fault } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + piece_size(up.pace), bytes.len)
+        Upload.piece(mut up, mut sock, bytes[at..end])?
+        at = end
+    }
+}
+
+priv fn send_file(path: str, mut up: Upload, mut sock: Sock)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Aborts } fails { Fault } {
+    let fd = match try std.sys.Fs.open(path, .Read) { .Ok(f) => f, .Err(e) => fail .Dial(e) }
+    let done = try send_open(fd, mut up, mut sock)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn send_open(fd: std.os.Fd, mut up: Upload, mut sock: Sock)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Aborts } fails { Fault } {
+    loop {
+        let buffer = std.bytes.Bytes.with_capacity(READ_CHUNK)
+        let n = match try std.sys.Fs.read_some(fd, mut buffer) { .Ok(n) => n, .Err(e) => fail .Io(e) }
+        if n == 0 { return }
+        send_bytes(buffer.view_of(), mut up, mut sock)?
+    }
+}
+
+fn Upload.piece(mut up: Upload, mut sock: Sock, bytes: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Fault } {
+    if bytes.len == 0 { return }
+    up.sent += bytes.len
+    if up.sent > up.max { fail .Given(body_too_long()) }
+    if up.length is .Some(n) && up.sent > n { fail wrong_length() }
+    if up.h2 {
+        Sock.speak(mut sock, bytes, false, up.limit)?
+        return pass(mut up.pace, mut up.meter, bytes.len, up.limit)?
+    }
+    let frame = std.bytes.Bytes.with_capacity(bytes.len + 16)
+    if up.chunked { frame.push_str("${std.text.fmt_hex_u64(bytes.len, 1)}\r\n") }
+    frame.push_bytes(bytes)
+    if up.chunked { frame.push_str("\r\n") }
+    Sock.write(mut sock, frame, up.limit)?
+    pass(mut up.pace, mut up.meter, bytes.len, up.limit)?
+}
+
+/// Where an answer came from.
+priv struct Link { url: str, start: u64, key: str }
+
+/// Turns the head of an answer into a response, with its body or the stream of it.
+priv fn receive(pool: std.sync.Mutex<Pool>, move sock: Sock, move head: Head, method: http.Method, link: Link, config: Config) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Error } {
+    let Head { status, reason, headers, framing, keep: again } = move head
+    let unpack: Unpack = .Plain
+    if config.decompress ?? true {
+        if method is .Head || status == 204 { let _ = headers.delete("content-encoding") }
+        else if Unpack.of(headers.get("content-encoding") ?? "") is .Some(step) {
+            unpack = step.clone()
+            let _ = headers.delete("content-encoding")
+        }
+    }
+    let total: Option<u64> = match headers.get("content-length") { .Some(text) => whole_number(text), .None => .None }
+    let rules = Rules.of(config)
+    let body = Body.new(framing)
+    if sock.talk.is_some() { body.h2 = true; body.done = false }
+    let x = Exchange {
+        id: pool.with { mut p => p.next += 1; p.next },
+        key: link.key.clone(),
+        sock,
+        keep: again && !link.key.is_empty(),
+        body,
+        unpack,
+        meter: Meter { url: link.url.clone(), upload: false, total },
+        pace: Pace { rate: (config.max_rate ?? MaxRate {}).download },
+        rules,
+    }
+    let response = Response { data: .Empty, status, status_text: reason, headers, config: config.clone(), url: link.url.clone() }
+    if config.response_type is .Some(.Stream) {
+        response.data = .Stream(Stream { id: x.id })
+        pool.with { mut p => p.open.push(move x) }
+    } else {
+        let bytes: Vec<u8> = []
+        loop {
+            match try Exchange.next(mut x) {
+                .Ok(.Some(piece)) => bytes.append_cloned(piece),
+                .Ok(.None) => break,
+                .Err(e) => {
+                    let why = explain(e, Rules.of(config), .Some(response))
+                    Exchange.close(move x)
+                    fail why
+                },
+            }
+        }
+        finish(pool, move x)
+        response.data = .Bytes(bytes)
+    }
+    response.duration = (std.sys.Clock.now() - link.start) / 1_000_000
+    response
+}
+
+priv fn failed(why: str) -> Error { Error { code: .RedirectionFailure, message: "Redirected request failed: $why" } }
+
+priv fn drop_headers(mut headers: Headers, prefix: str) {
+    let names: Vec<str> = []
+    for h in headers.entries() { if std.text.lower(h.name).starts_with(prefix) { names.push(h.name.clone()) } }
+    for name in names { let _ = headers.delete(name) }
+}
+
+/// Works out where a redirect leads, and takes from `headers` what must not go there.
+priv fn redirect(from: Target, head: Head, method: http.Method, mut headers: Headers, config: Config) -> Target fails { Error } {
+    // A relative address is relative to the host the request named, as follow-redirects has it.
+    let base = from.clone()
+    let named = headers.get("Host") ?? Target.authority(from)
+    if named != Target.authority(from) {
+        match try target("${from.scheme}://$named") {
+            .Ok(t) => base = Target { path: from.path.clone(), ..t.clone() },
+            .Err(e) => fail failed(e.message),
+        }
+    }
+    let _ = headers.delete("Host")
+    let next = match try target(resolve(base, head.headers.get("location") ?? "")) {
+        .Ok(t) => t.clone(),
+        .Err(e) => fail failed(e.message),
+    }
+    let _ = headers.delete("Proxy-Authorization")
+    let host = Target.authority(next)
+    let away = next.scheme != from.scheme && next.scheme != "https" || host != named && !host.ends_with(".$named")
+    if away || Target.origin(next) != Target.origin(from) {
+        for name in ["authorization", "cookie"] { let _ = headers.delete(name) }
+        for name in config.sensitive_headers ?? [] { let _ = headers.delete(name) }
+    }
+    if config.before_redirect is .Some(hook) {
+        let r = Redirect {
+            status: head.status, response_headers: head.headers.clone(), from: Target.href(from),
+            url: Target.href(next), method, headers: headers.clone(),
+        }
+        if hook(mut r) is .Err(e) { fail failed(e.message) }
+        headers = r.headers.clone()
+        check_headers(headers)?
+        if r.url != Target.href(next) {
+            next = match try target(r.url) { .Ok(t) => t.clone(), .Err(e) => fail failed(e.message) }
+        }
+    }
+    next
+}
+
+/// Puts a failure in axios's words.
+priv fn explain(f: Fault, rules: Rules, response: Option<Response>) -> Error {
+    match f {
+        .Timeout if rules.timeout > 0 =>
+            Error { code: if rules.late.clarify { .TimedOut } else { .ConnAborted }, message: rules.late.message.clone() },
+        .Timeout => Error { code: .TimedOut, message: "connect ETIMEDOUT" },
+        .Canceled => Error { code: .Canceled, message: "canceled" },
+        .Dial(e) => {
+            let code = io_code(e)
+            Error { code, message: "connect ${code.text()} ${e.path}" }
+        },
+        .Io(e) => {
+            let code = io_code(e)
+            Error { code, message: "socket ${code.text()}", response: response.clone() }
+        },
+        .Tls(e) => tls_error(e),
+        .NoAddress(host) => Error { code: .NotFound, message: "getaddrinfo ENOTFOUND $host" },
+        .BadName(host) => Error { code: .CertName, message: "Hostname/IP does not match certificate's altnames: $host is not a host name" },
+        .Hangup => Error { code: .ConnReset, message: "socket hang up" },
+        .Cut => match response {
+            .Some(_) => Error { code: .BadResponse, message: "stream has been aborted", response: response.clone() },
+            .None => Error { code: .ConnReset, message: "aborted" },
+        },
+        .BadReply { code, message } => Error { code, message: message.clone() },
+        .TooLong => Error { code: .BadResponse, message: "maxContentLength size of ${rules.max} exceeded" },
+        .Broken(detail) => Error { code: .Decompress, message: detail.clone(), response: response.clone() },
+        .Given(e) => e.clone(),
+    }
+}
+
+priv fn io_code(e: std.sys.IoError) -> Code {
+    match e.kind {
+        .NotFound => .NoEntry,
+        .Denied => .Denied,
+        .TimedOut => .TimedOut,
+        .BrokenPipe => .BrokenPipe,
+        .Other(code) if code == std.os.ECONNREFUSED => .ConnRefused,
+        .Other(code) if code == std.os.ECONNRESET => .ConnReset,
+        .Other(code) if code == std.os.EHOSTUNREACH => .Unreachable,
+        .Other(code) if code == std.os.ENETUNREACH => .NetUnreachable,
+        .Other(code) if code == std.os.ETIMEDOUT => .TimedOut,
+        .Other(code) if code == std.os.ECANCELED => .Canceled,
+        _ => .Network,
+    }
+}
+
+priv fn tls_error(e: tls.Error) -> Error {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .Expired => Error { code: .CertExpired, message: "certificate has expired" },
+            .NotYetValid => Error { code: .CertNotYetValid, message: "certificate is not yet valid" },
+            .UnknownIssuer => Error { code: .CertUnknown, message: "unable to verify the first certificate" },
+            .NameMismatch => Error { code: .CertName, message: "Hostname/IP does not match certificate's altnames" },
+            _ => Error { code: .Tls, message: "certificate refused: $fault" },
+        },
+        .Io(fault) => { let code = io_code(fault); Error { code, message: "socket ${code.text()}" } },
+        .Truncated(_) => Error { code: .ConnReset, message: "Client network socket disconnected before secure TLS connection was established" },
+        _ => Error { code: .Tls, message: "TLS failed: $e" },
+    }
+}
+
+priv fn check_socket(config: Config) fails { Error } {
+    let path = config.socket_path ?? ""
+    if config.allowed_socket_paths is .Some(allowed) {
+        for entry in allowed { if tidy(entry) == tidy(path) { return } }
+        fail Error { code: .BadOptionValue, message: "socketPath \"$path\" is not permitted by allowedSocketPaths" }
+    }
+}
+
+/// A path without `.`, `..` and doubled slashes.
+priv fn tidy(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !out.is_empty() && out[out.len() - 1] != ".." { let _ = out.pop() ?? ""; continue }
+        out.push(part.clone())
+    }
+    "${if path.starts_with("/") { "/" } else { "" }}${std.text.join(out, "/")}"
+}
+
+/// The answer to a `data:` address, which holds its own body.
+priv fn data_answer(url: str, config: Config) -> Response fails { Error } {
+    let answer = Response { data: .Bytes([]), status: 200, status_text: "OK", headers: Headers.new(), config: config.clone(), url: url.clone() }
+    if !((config.method ?? .Get) is .Get) {
+        answer.status = 405
+        answer.status_text = "method not allowed"
+        answer.data = .Empty
+        return answer
+    }
+    let bad = Error { code: .BadRequest, message: "Invalid URL" }
+    let comma = url.find(",") ?? fail bad
+    let kind = std.text.lower(url[5..comma].clone())
+    let body = url[comma + 1..url.len()].clone()
+    let bytes: Vec<u8> = []
+    if kind.ends_with(";base64") {
+        let text = std.bytes.Bytes.new()
+        for c in unescape_bytes(body) {
+            // As lenient as Node: the URL alphabet is read too, and anything else is skipped.
+            if std.text.is_ascii_alnum(c) || c == '+' || c == '/' { text.push_byte(c) }
+            else if c == '-' { text.push_byte('+') }
+            else if c == '_' { text.push_byte('/') }
+            else if c == '=' { break }
+        }
+        while text.len() % 4 != 0 { text.push_byte('=') }
+        bytes = match try std.enc.base64_decode_vec(text.view_of(), .Standard) { .Ok(b) => b.clone(), .Err(_) => fail bad }
+    } else {
+        bytes = match try std.enc.percent_decode_bytes(body) {
+            .Ok(b) => b.clone(),
+            .Err(_) => fail Error { code: .BadRequest, message: "URI malformed" },
+        }
+    }
+    if config.max_content_length is .Some(max) && bytes.len() > max { fail explain(.TooLong, Rules.of(config), .None) }
+    answer.data = .Bytes(bytes)
+    answer
+}
+
+priv fn unescape_bytes(text: str) -> Vec<u8> {
+    match try std.enc.percent_decode_bytes(text) { .Ok(b) => b.clone(), .Err(_) => std.bytes.of_str(text) }
+}

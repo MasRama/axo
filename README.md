@@ -9,7 +9,7 @@ namespace demo
 struct Repo { full_name: str, stargazers_count: u64 }
 
 pub fn main() fails { axo.Error, std.sys.IoError } {
-    provide { axo.Host, http.Client.Reactor(axo.live()) } {
+    provide { axo.Live } {
         let api = axo.create(base_url: .Some("https://api.github.com"), timeout: .Some(5000))
         let repo = api.get("/repos/anomalyco/blood")?.json<Repo>()?
         std.sys.Stdio.write_out("${repo.full_name}: ${repo.stargazers_count} stars\n")?
@@ -22,21 +22,17 @@ pub fn main() fails { axo.Error, std.sys.IoError } {
 
 ## How close to axios
 
-**264 of 273 cases** give the same result as axios 1.23.0 in Node: the same request on the wire, and the same response or error for the caller. CI sends every case with both. The other 9 differ because of Blood's HTTP transport:
+**477 of 483 cases** give the same result as axios 1.23.0 in Node: the same request on the wire, and the same response or error for the caller. CI sends every case with both. The other 6 are different on purpose:
 
-- A header you turn off is not sent, except `User-Agent` and `Accept`: the transport then sends `blood` and `*/*`.
-- Brackets, braces, `|`, `^` and backticks in an address are sent escaped. axios sends most of them as they are.
-- A text or bytes body without a `Content-Type` is sent as `application/octet-stream`. This does not concern `post`, `put` and `patch`, which have a default type.
-- `QUERY` without data has no `Content-Length: 0`.
-- `status_text` is the standard phrase for the status, not the one the server sent.
-- A 205 response with a body is an error.
-- When the connection breaks in the middle of a body, `error.response` has no headers.
+- axios sends a password from `http_proxy` without decoding it, so `p%40` stays `p%40`. axo sends `p@`.
+- Over HTTP/2, axios leaves out `auth`, fails on `get` and `delete` with a body, and waits forever when the server closes the connection. axo sends both and reports `ECONNRESET`.
+- Over HTTP/2, axios sends a `Host` header of your own next to an `:authority` that says something else, which the standard forbids. axo puts it in `:authority`.
 
-`User-Agent` names axo instead of axios, and connection headers and multipart boundaries are not compared.
+`User-Agent` names axo instead of axios, and multipart boundaries are not compared.
 
 ## Install
 
-You need Linux and Blood 0.0.24. Add axo and `http` to your `package.blood`, with what they and their own dependencies may use:
+You need Linux and Blood 0.0.24. Add axo to your `package.blood`, with what it and its own dependencies may use:
 
 ```blood
 Package {
@@ -50,12 +46,12 @@ Package {
             source: .Git { url: "https://github.com/MasRama/axo.git", branch: "main" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["axo", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["axo", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["axo", "tls"], caps: [.Fs] }
+        Grant { via: ["axo", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -76,7 +72,7 @@ let made = api.post("/items", axo.body(Item { name: "Tea", tags: ["hot"] }))?
 
 let form = axo.FormData.new()
 form.append("title", "Receipt")
-form.append_file("file", "receipt.txt", "text/plain", std.bytes.of_str("Total: 5"))
+form.append_path("file", "receipt.pdf", "application/pdf", "/tmp/receipt.pdf")
 let sent = api.post("/files", .Form(form))?
 ```
 
@@ -95,7 +91,39 @@ match try api.get("/items/9") {
 }
 ```
 
-To cancel a request, cancel the task it runs in. The error is then `ERR_CANCELED`, and `is_cancel()` is true.
+`e.to_json()` is the error with its config, for a log. Name the keys to hide in `redact`.
+
+### Streams
+
+With `response_type: .Some(.Stream)` the response is there as soon as its headers are:
+
+```blood
+let big = api.get("/export", response_type: .Some(.Stream))?
+if big.stream() is .Some(body) {
+    while body.next()? is .Some(piece) { std.sys.Stdio.write_out("${piece.len()} bytes\n")? }
+}
+```
+
+A stream can be the body of another request. `.File(path)` sends a file from disk, and `.Source(name)` sends what your own `axo.Source` layer hands out.
+
+### Several requests at once
+
+Make the instance inside each task. The tasks still share their connections.
+
+```blood
+priv fn client() -> axo.Instance { axo.create(base_url: .Some("https://api.github.com")) }
+priv fn page(path: str) -> str needs { axo.Adapter } fails { axo.Error } { client().get(path)?.text() }
+
+priv fn two() -> (str, str) needs { axo.Adapter, std.tasks.Tasks } {
+    scope {
+        let a = fork { page("/zen") ?? "" }
+        let b = fork { page("/octocat") ?? "" }
+        (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+    }
+}
+```
+
+`axo.abort_controller()` works like `AbortController`: pass its `signal` in the config and call `abort()` from another task.
 
 ### Interceptors
 
@@ -109,20 +137,50 @@ let id = api.request_interceptors.use(token)
 api.request_interceptors.eject(id)
 ```
 
-`add` takes an `axo.Interceptor` with `fulfilled`, `rejected` and `run_when`. Request interceptors run last added first, as in axios.
+`add` takes an `axo.Interceptor` with `fulfilled`, `rejected`, `run_when` and `synchronous`. Request interceptors run last added first, as in axios.
 
-### Tests
+### Adapters
 
-Give your code `http.Client.Stub` instead of `http.Client.Reactor` and it runs without a network.
+`axo.Adapter` is the `adapter` of axios. An interceptor cannot send requests itself, but an adapter can:
+
+```blood
+/// Sends a request again when the server is busy.
+layer Retry: axo.Adapter needs { axo.Adapter, std.sys.Clock } {
+    fn send(config: axo.Config) -> axo.Response fails { axo.Error } {
+        let answer = axo.Adapter.send(config)?
+        if answer.status != axo.status.SERVICE_UNAVAILABLE { return answer }
+        std.sys.Clock.sleep(std.time.millis(500))
+        axo.Adapter.send(config)?
+    }
+    fn read(stream: axo.Stream) -> Option<Vec<u8>> fails { axo.Error } { axo.Adapter.read(stream)? }
+    fn close(stream: axo.Stream) { axo.Adapter.close(stream) }
+}
+```
+
+Start the program with `provide { axo.Live, Retry }`. In tests, provide only an adapter that answers by itself, and nothing touches the network.
+
+### Named differently
+
+| axios | axo |
+| --- | --- |
+| `onUploadProgress`, `onDownloadProgress` | a layer for `axo.Events`: `provide { axo.Host, Bar, axo.NoSource, axo.NoUnixSockets, axo.Http }` |
+| `httpsAgent: { ca, servername }` | `ca`, `server_name` |
+| `headers: { post: { .. } }` | `method_headers` |
+| `method: 'PROPFIND'` | `method_name` |
+| `http2Options: { sessionTimeout }` | `http2_options` |
+| `validateStatus: null` | `validate_status: .Some(axo.any_status)` |
+| `socketPath` | `socket_path`, with a layer for [`axo.UnixSockets`](src/system.blood) |
+| `axios.toFormData`, `axios.formToJSON`, `axios.mergeConfig` | `axo.to_form_data`, `axo.form_to_json`, `Config.merge` |
+| `HttpStatusCode.NotFound` | `axo.status.NOT_FOUND` |
+| `headers.getContentType()` | `headers.get("Content-Type")` |
+| `axios.all`, `axios.spread`, `CancelToken` | `scope` and `fork`, `axo.abort_controller()` |
 
 ## Not included
 
-- Proxies, HTTP/2, Unix sockets and TLS below 1.3: Blood's client has no support for them.
-- `responseType: "stream"`, progress events and `maxRate`: axo reads a whole body at once.
-- `beforeRedirect`, custom adapters, defaults per method (`headers.post`) and `synchronous` interceptors.
-- What only a browser does, such as XSRF cookies.
-
-`timeout` counts connecting and waiting for the headers separately, so a request can take up to twice as long before it fails.
+- TLS 1.2, client certificates and `rejectUnauthorized: false`: Blood's TLS has none of them.
+- Several HTTP/2 requests on one connection at the same time. Requests made together open a connection each.
+- `httpAgent` and `transport` as objects. An `axo.Adapter` layer takes their place.
+- What only a browser does: `withCredentials`, XSRF cookies and the `xhr` and `fetch` adapters.
 
 ## License
 

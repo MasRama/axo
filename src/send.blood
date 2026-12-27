@@ -3,129 +3,32 @@ namespace axo
 /// The version axo reports in `User-Agent`.
 pub const VERSION: str = "0.0.0"; // x-release-please-version
 
-priv const NO_LIMIT: u64 = 1 << 40;
-
-/// Sends one request and reads the answer: axios's `dispatchRequest` and its Node adapter.
-priv fn dispatch(move config: Config) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+/// Sends one request and reads the answer: axios's `dispatchRequest`.
+priv fn dispatch(move config: Config) -> Response needs { Adapter } fails { Error } {
     let method = config.method ?? .Get
-    let headers = config.headers.clone()
-    let data = config.data.clone()
+    let ready = config.clone()
     if config.transform_request is .Some(steps) {
-        for i in 0..steps.len() { let step = steps[i]; data = step(move data, mut headers).clone() }
+        for i in 0..steps.len() { let step = steps[i]; ready.data = step(move ready.data, mut ready.headers).clone() }
     }
-    let payload = write_body(data, mut headers, config)?
-    if method is .Post | .Put | .Patch { headers.set_default("Content-Type", "application/x-www-form-urlencoded") }
-
-    let query = match config.params {
-        .Some(params) => try { write_query(params, config.params_serializer ?? Serializer {})? } catch {
-            e => fail Error { code: .BadRequest, message: e.message.clone() },
-        },
-        .None => "",
-    }
-    let to = target(full_path(config)?, query)?
-    headers.set_default("User-Agent", "axo/$VERSION")
-    headers.set_default("Accept-Encoding", "gzip, compress, deflate, br")
-    let auth = if config.auth.is_some() { config.auth.clone() } else { to.auth.clone() }
-    if auth is .Some(a) { headers.set("Authorization", basic(a)) }
-    let size = match payload { .Some(b) => b.len(), .None => 0 }
-    if config.max_body_length is .Some(max) && size > max {
-        fail Error { code: .BadRequest, message: "Request body larger than maxBodyLength limit" }
-    }
-
-    let start = std.sys.Clock.now()
-    let origin = place(to.url)
-    let url = to.url.clone()
-    let hops: u64 = 0
-    let max_hops = config.max_redirects ?? 21
-    loop {
-        let reply = exchange(method, url, headers, payload, config, start)?
-        let location = reply.headers.get("location") ?? ""
-        if max_hops > 0 && reply.status >= 300 && reply.status < 400 && !location.is_empty() {
-            hops += 1
-            if hops > max_hops {
-                fail Error { code: .TooManyRedirects, message: "Maximum number of redirects exceeded" }
-            }
-            let next = follow(url, location)?
-            if (reply.status == 301 || reply.status == 302) && method is .Post
-                || reply.status == 303 && !(method is .Get | .Head) {
-                method = .Get
-                payload = .None
-                let names: Vec<str> = []
-                for h in headers.entries() { if std.text.lower(h.name).starts_with("content-") { names.push(h.name.clone()) } }
-                for name in names { let _ = headers.delete(name) }
-            }
-            let _ = headers.delete("Host")
-            leave_origin(place(url), place(next.url), config, mut headers)
-            if auth is .Some(a) && place(next.url) == origin { headers.set("Authorization", basic(a)) }
-            url = next.url.clone()
-            continue
-        }
-        let took = (std.sys.Clock.now() - start) / 1_000_000
-        return settle(move reply, method, url, took, move config)?
-    }
+    ready.data = match try write_body(ready.data, mut ready.headers, config) { .Ok(d) => d.clone(), .Err(e) => fail e.about(ready) }
+    if method is .Post | .Put | .Patch { ready.headers.set_default("Content-Type", "application/x-www-form-urlencoded") }
+    ready.method = .Some(method)
+    let answer = match move (try Adapter.send(ready)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
+    match move (try settle(move answer)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
 }
 
-/// What a header block and a body came to, before they are read.
-priv struct Reply { status: u16, headers: Headers, body: Vec<u8> }
-
-priv fn exchange(method: http.Method, url: str, headers: Headers, payload: Option<Vec<u8>>, config: Config, start: u64) -> Reply
-    needs { http.Client, std.sys.Clock } fails { Error } {
-    let limit = config.timeout ?? 0
-    let left = limit
-    if limit > 0 {
-        let spent = (std.sys.Clock.now() - start) / 1_000_000
-        if spent >= limit { fail timed_out(config, limit) }
-        left = limit - spent
-    }
-    let request = http.ClientRequest.new(method, url)
-        .with_timeout(http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: 0, idle_ms: limit })
-        .with_max_response_bytes(NO_LIMIT)
-    for h in headers.entries() {
-        // The transport writes the length of the body itself.
-        if h.disabled || std.text.eq_ignore_ascii_case(h.name, "content-length") { continue }
-        for value in h.values {
-            try { request.headers.append(h.name, value)? } catch {
-                _ => fail Error { code: .BadRequest, message: "Invalid header ${h.name}" },
-            }
-        }
-    }
-    if payload is .Some(bytes) { request = request.with_bytes_body(bytes.clone()) }
-    let got = match try http.Client.execute(request) {
-        .Ok(r) => r,
-        .Err(e) => fail from_transport(e, config, limit),
-    }
-    Reply { status: got.status, headers: received(got.headers), body: got.body.clone() }
-}
-
-priv fn received(from: http.ClientHeaders) -> Headers {
-    let out = Headers.new()
-    for h in from.entries() { add_header(mut out, std.text.lower(h.name), std.text.from_utf8_lossy(h.value)) }
+priv fn Error.about(e: Error, config: Config) -> Error {
+    let out = e.clone()
+    if out.config.is_none() { out.config = .Some(config.clone()) }
     out
 }
 
-priv fn settle(move reply: Reply, method: http.Method, url: str, took: u64, move config: Config) -> Response fails { Error } {
-    let Reply { status, headers, body } = move reply
-    let encoding = std.text.lower(headers.get("content-encoding") ?? "")
-    let packed = false
-    if config.decompress ?? true {
-        if method is .Head || status == 204 { let _ = headers.delete("content-encoding") }
-        else if encoding is "gzip" | "x-gzip" | "compress" | "x-compress" | "deflate" | "br" {
-            packed = !body.is_empty()
-            let _ = headers.delete("content-encoding")
-        }
-    }
-    let response = Response { data: .Empty, status, status_text: status_text(status), headers, config, url: url.clone(), duration: took }
-    let max = response.config.max_content_length ?? NO_LIMIT
-    if packed {
-        body = match move decompress(encoding, body, max) {
-            .Done(plain) => plain,
-            .TooLong => fail too_long(max),
-            .Broken(detail) => fail Error { code: .Decompress, message: detail, response: .Some(response) },
-        }
-    }
-    if body.len() > max { fail too_long(max) }
-
-    response.data = raw_body(move body, response.config)
+/// Applies `transform_response` and `validate_status`.
+priv fn settle(move response: Response) -> Response fails { Error } {
+    let status = response.status
+    // axios hands over what a `data:` address holds as bytes, unless text was asked for.
+    let raw = response.config.response_type is .Some(.Text) || !std.text.lower(response.url).starts_with("data:")
+    if raw && response.data is .Bytes(bytes) { response.data = raw_body(bytes.clone(), response.config) }
     if response.config.transform_response is .Some(steps) {
         for i in 0..steps.len() {
             let step = steps[i]
@@ -144,155 +47,11 @@ priv fn settle(move reply: Reply, method: http.Method, url: str, took: u64, move
     }
 }
 
-priv fn too_long(max: u64) -> Error {
-    Error { code: .BadResponse, message: "maxContentLength size of $max exceeded" }
-}
-
-priv enum Unpacked { Done { body: Vec<u8> }, TooLong, Broken { detail: str } }
-
-priv fn decompress(encoding: str, body: Vec<u8>, max: u64) -> Unpacked {
-    if encoding == "br" {
-        return match try brotli.decompress(body, max) {
-            .Ok(plain) => .Done(plain.clone()),
-            .Err(e) => .Broken("$e"),
-        }
-    }
-    if body[0] == 0x1f { return gunzip(body, max) }
-    // Some servers leave out the zlib header that `deflate` asks for.
-    let raw = encoding == "deflate" && body[0] != 0x78
-    let options = std.compress.deflate.Options { max_out: max }
-    let got = if raw { try std.compress.deflate.inflate(body, options) } else { try std.compress.deflate.inflate_zlib(body, options) }
-    match got {
-        .Ok(plain) => .Done(plain.clone()),
-        .Err(std.compress.deflate.Error.OutputTooLarge) => .TooLong,
-        .Err(e) => .Broken("$e"),
-    }
-}
-
-/// Gives back what there is when the data ends early, as axios does.
-priv fn gunzip(body: Vec<u8>, max: u64) -> Unpacked {
-    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max })
-    let out: Vec<u8> = []
-    let at: u64 = 0
-    loop {
-        match try decoder.push_bounded(body[at..body.len()], 65_536, mut out) {
-            .Ok(step) => {
-                at += step.0
-                if step.0 == 0 && step.1 == 0 { return .Done(out) }
-            },
-            .Err(std.compress.gzip.Error.OutputTooLarge) => return .TooLong,
-            .Err(e) => return .Broken("$e"),
-        }
-    }
-}
-
-/// The reason phrase Node gives a status. The transport does not say which one the server sent.
-priv fn status_text(status: u16) -> str {
-    match status {
-        203 => "Non-Authoritative Information",
-        207 => "Multi-Status",
-        208 => "Already Reported",
-        226 => "IM Used",
-        300 => "Multiple Choices",
-        305 => "Use Proxy",
-        402 => "Payment Required",
-        406 => "Not Acceptable",
-        407 => "Proxy Authentication Required",
-        413 => "Payload Too Large",
-        418 => "I'm a Teapot",
-        421 => "Misdirected Request",
-        422 => "Unprocessable Entity",
-        423 => "Locked",
-        424 => "Failed Dependency",
-        425 => "Too Early",
-        426 => "Upgrade Required",
-        428 => "Precondition Required",
-        451 => "Unavailable For Legal Reasons",
-        506 => "Variant Also Negotiates",
-        507 => "Insufficient Storage",
-        508 => "Loop Detected",
-        509 => "Bandwidth Limit Exceeded",
-        510 => "Not Extended",
-        511 => "Network Authentication Required",
-        _ => http.reason(status),
-    }
-}
-
-priv fn follow(from: str, location: str) -> Target fails { Error } {
-    let next = match try std.url.resolve(from, escape(location, "\"<>`{}")) {
-        .Ok(u) => u.href(),
-        .Err(_) => fail Error { code: .InvalidUrl, message: "Invalid URL" },
-    }
-    try { target(next)? } catch {
-        e => fail Error { code: .RedirectionFailure, message: "Redirected request failed: ${e.message}" },
-    }
-}
-
-@derive(Eq)
-priv struct Place { scheme: str, host: str, port: u16 }
-
-priv fn place(url: str) -> Place {
-    match try http.parse_url(url) {
-        .Ok(u) => Place { scheme: if u.scheme is .Https { "https" } else { "http" }, host: u.host.clone(), port: u.port },
-        .Err(_) => Place { scheme: "", host: "", port: 0 },
-    }
-}
-
-/// Drops what the next address must not see: credentials when the host changes to anything but a
-/// subdomain or HTTPS is left, and `sensitive_headers` whenever the origin changes.
-priv fn leave_origin(a: Place, b: Place, config: Config, mut headers: Headers) {
-    let same_host = a.host == b.host && a.port == b.port
-    let subdomain = b.host.ends_with(".${a.host}")
-    if a.scheme != b.scheme && b.scheme != "https" || !same_host && !subdomain {
-        for name in ["authorization", "proxy-authorization", "cookie"] { let _ = headers.delete(name) }
-    }
-    if a != b {
-        for name in config.sensitive_headers ?? [] { let _ = headers.delete(name) }
-    }
-}
-
-priv fn timed_out(config: Config, limit: u64) -> Error {
-    let flags = config.transitional ?? Transitional {}
-    Error {
-        code: if flags.clarify_timeout_error { .TimedOut } else { .ConnAborted },
-        message: config.timeout_error_message.clone() ?? "timeout of ${limit}ms exceeded",
-    }
-}
-
-priv fn from_transport(e: http.ClientError, config: Config, limit: u64) -> Error {
-    let message = e.describe()
-    match e {
-        .Request { kind, .. } => match kind {
-            .Timeout { .. } if limit > 0 => timed_out(config, limit),
-            .Timeout { .. } => Error { code: .TimedOut, message },
-            .Cancelled => Error { code: .Canceled, message: "canceled" },
-            .InvalidUrl { .. } => Error { code: .InvalidUrl, message: "Invalid URL" },
-            .InvalidHeader { .. } => Error { code: .BadRequest, message },
-            .Dns { host, .. } => Error { code: .NotFound, message: "getaddrinfo ENOTFOUND $host" },
-            .Tls { .. } => Error { code: .Tls, message },
-            .Connect { .. } => Error { code: .ConnRefused, message },
-            // The connection closed before the headers were complete.
-            .BodyRead { .. } => Error { code: .ConnReset, message: "socket hang up" },
-            .Transport { .. } => Error { code: .ConnReset, message },
-            _ => Error { code: .Network, message },
-        },
-        // What came back is not HTTP.
-        .Response { status, .. } if status == 0 => Error { code: .BadResponse, message },
-        .Response { status, headers, url, .. } => Error {
-            code: .BadResponse,
-            message: "stream has been aborted",
-            response: .Some(Response {
-                data: .Empty, status, status_text: status_text(status), headers: received(headers), config: config.clone(), url: url.clone(),
-            }),
-        },
-    }
-}
-
 /// The value of `Authorization` for a username and password.
-priv fn basic(auth: Auth) -> str {
-    let pair = "${auth.username}:${auth.password}"
-    let bytes: [u8] = pair
+priv fn basic(auth: Auth) -> str { "Basic ${base64("${auth.username}:${auth.password}")}" }
+
+priv fn base64(bytes: [u8]) -> str {
     let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len, .Standard), 0)
     let _ = std.enc.base64_encode_into(bytes, .Standard, mut out)
-    "Basic ${std.text.from_utf8_lossy(out)}"
+    std.text.from_utf8_lossy(out)
 }

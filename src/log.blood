@@ -1,0 +1,98 @@
+/// Failures as JSON for a log, with the keys axios uses.
+namespace axo
+
+priv const REDACTED: str = "[REDACTED ****]";
+
+/// The failure with the config of its request, as `toJSON` of axios writes it. The values of the keys
+/// in `redact` are replaced at any depth, but not inside a request body, which is text by then. The response is there with `serialize_error_response`.
+pub fn Error.to_json(e: Error) -> std.json.Value {
+    let out = object()
+    out.push("message", .Str(e.message.clone()))
+    out.push("name", .Str(if e.is_cancel() { "CanceledError" } else { "AxiosError" }))
+    out.push("code", .Str(e.code.text()))
+    if e.status() is .Some(status) { out.push("status", std.json.Value.from_u64(status.to_u64())) }
+    let config = e.config ?? return out.finish()
+    let hidden: Vec<str> = (config.redact ?? []).map { k => std.text.lower(k) }
+    out.push("config", redacted(config_json(config), hidden))
+    if (config.serialize_error_response ?? false) && e.response is .Some(r) {
+        let part = object()
+        part.push("statusText", .Str(r.status_text.clone()))
+        part.push("headers", r.headers.to_json())
+        if data_json(r.data, false) is .Some(data) { part.push("data", data) }
+        // The status is no secret: it is above too.
+        let whole = object()
+        whole.push("status", std.json.Value.from_u64(r.status.to_u64()))
+        if redacted(part.finish(), hidden) is .Object { keys, values } {
+            for i in 0..keys.len() { whole.push(keys[i], values[i].clone()) }
+        }
+        out.push("response", whole.finish())
+    }
+    out.finish()
+}
+
+priv fn config_json(c: Config) -> std.json.Value {
+    let out = object()
+    let text = [("url", c.url.clone()), ("baseURL", c.base_url.clone()), ("socketPath", c.socket_path.clone()), ("timeoutErrorMessage", c.timeout_error_message.clone())]
+    for pair in text { if pair.1 is .Some(value) { out.push(pair.0, .Str(value.clone())) } }
+    let method = c.method_name.clone() ?? (c.method ?? .Get).name()
+    out.push("method", .Str(std.text.lower(method)))
+    out.push("headers", c.headers.to_json())
+    if c.params is .Some(params) { out.push("params", params.clone()) }
+    if data_json(c.data, true) is .Some(data) { out.push("data", data) }
+    if c.auth is .Some(auth) { out.push("auth", auth_json(auth)) }
+    let numbers: Vec<(str, Option<u64>)> = [
+        ("timeout", .Some(c.timeout ?? 0)), ("maxRedirects", c.max_redirects), ("maxContentLength", c.max_content_length), ("maxBodyLength", c.max_body_length),
+        ("httpVersion", match c.http_version { .Some(v) => .Some(v.to_u64()), .None => .None }),
+    ]
+    for pair in numbers { if pair.1 is .Some(n) { out.push(pair.0, std.json.Value.from_u64(n)) } }
+    if c.proxy is .Some(.Server(server)) {
+        let at = object()
+        at.push("protocol", .Str(server.protocol.clone()))
+        at.push("host", .Str(server.host.clone()))
+        if server.port is .Some(port) { at.push("port", std.json.Value.from_u64(port.to_u64())) }
+        if server.auth is .Some(auth) { at.push("auth", auth_json(auth)) }
+        out.push("proxy", at.finish())
+    }
+    if c.redact is .Some(keys) {
+        let all: Vec<std.json.Value> = keys.map { k => std.json.Value.Str(k.clone()) }
+        out.push("redact", .List(all.items))
+    }
+    out.finish()
+}
+
+priv fn auth_json(auth: Auth) -> std.json.Value {
+    let out = object()
+    out.push("username", .Str(auth.username.clone()))
+    out.push("password", .Str(auth.password.clone()))
+    out.finish()
+}
+
+/// Text and JSON only. By the time a request is sent its body is bytes, which count if they are text.
+priv fn data_json(data: Data, sent: bool) -> Option<std.json.Value> {
+    match data {
+        .Json(value) => .Some(value.clone()),
+        .Text(text) => .Some(std.json.Value.Str(text.clone())),
+        .Bytes(bytes) if sent => match try bytes.to_str() { .Ok(text) => .Some(std.json.Value.Str(text.clone())), .Err(_) => .None },
+        _ => .None,
+    }
+}
+
+priv fn redacted(value: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = object()
+            for i in 0..keys.len() {
+                let key = std.text.lower(keys[i])
+                let secret = for h in hidden { if h == key { break true } } else { false }
+                out.push(keys[i], if secret { std.json.Value.Str(REDACTED) } else { redacted(values[i], hidden) })
+            }
+            out.finish()
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(redacted(items[i], hidden)) }
+            .List(out.items)
+        },
+        _ => value.clone(),
+    }
+}

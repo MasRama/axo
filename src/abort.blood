@@ -1,0 +1,34 @@
+/// Stopping a request from another task. A request also stops when the task that made it is cancelled.
+namespace axo
+
+/// For the `signal` of one config or many.
+@derive(Copy, Eq)
+pub struct Signal { priv id: u64 }
+
+/// Stops every request that has its signal, those that start later included.
+@derive(Copy)
+pub struct AbortController { pub signal: Signal }
+
+/// Remembers which signals were aborted. `axo.Live` holds a layer for it.
+pub shareable service Aborts default NoAborts {
+    fn next() -> u64 { 0 }
+    fn abort(signal: Signal) { let _ = signal }
+    fn is_aborted(signal: Signal) -> bool { let _ = signal; false }
+}
+/// For tests that abort nothing.
+pub layer NoAborts: Aborts {}
+
+priv struct Signals { made: u64, aborted: Vec<u64> }
+
+pub layer AbortSet: Aborts {
+    let state: std.sync.Mutex<Signals> = std.sync.Mutex.new(Signals { made: 0, aborted: [] })
+    defer forget(move state)
+    fn next() -> u64 { state.with { mut s => s.made += 1; s.made } }
+    fn abort(signal: Signal) { state.with { mut s => if !s.aborted.contains(signal.id) { s.aborted.push(signal.id) } } }
+    fn is_aborted(signal: Signal) -> bool { state.with { mut s => s.aborted.contains(signal.id) } }
+}
+priv fn forget(move state: std.sync.Mutex<Signals>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub fn abort_controller() -> AbortController needs { Aborts } { AbortController { signal: Signal { id: Aborts.next() } } }
+pub fn AbortController.abort(c: AbortController) needs { Aborts } { Aborts.abort(c.signal) }
+pub fn Signal.aborted(s: Signal) -> bool needs { Aborts } { Aborts.is_aborted(s) }
