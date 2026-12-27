@@ -17,8 +17,7 @@ pub shareable service Adapter {
 /// What a program needs for live requests: `provide { axo.Live } { .. }` in `main`.
 pub bundle Live = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, SystemVariables, AbortSet, Quiet, NoSource, NoUnixSockets, Http }
 
-/// For `socket_path`: `provide { axo.LiveUnix, std.os.Libc, axo.CUnixSockets } { .. }`. Such a
-/// program must say `ffi: Ffi {}` in its `package.blood`.
+/// `axo.Live` for programs with a layer of their own for [[UnixSockets]].
 pub bundle LiveUnix = { Host, Quiet, NoSource, Http }
 
 /// `axo.Live` without the parts a program may want to bring itself:

@@ -183,7 +183,7 @@ priv fn connect(pool: std.sync.Mutex<Pool>, trip: Trip, to: Target) -> Sock
     if config.socket_path is .Some(path) {
         let fd = try { UnixSockets.connect(path)? } catch {
             e => fail if e.kind is .Invalid {
-                Fault.Given(Error { code: .NotSupported, message: "socket_path needs axo.CUnixSockets, see axo.LiveUnix" })
+                Fault.Given(Error { code: .NotSupported, message: "socket_path needs a layer for axo.UnixSockets" })
             } else { dial_fault(e, path) },
         }
         let sock = Sock.wrap(move fd)?

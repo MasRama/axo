@@ -315,6 +315,12 @@ priv fn send(api: axo.Instance, case: std.json.Value) -> axo.Response needs { ax
     }
 }
 
+layer Sockets: axo.UnixSockets needs { std.os.Libc } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_connect(path)? } catch { e => fail std.sys.io_of(e.code, path) }
+    }
+}
+
 /// Writes each event as a line on stderr. `run.mjs` looks at the last one of each body.
 layer Told: axo.Events needs { std.sys.Stdio } {
     fn progress(e: axo.Progress) {
@@ -337,7 +343,7 @@ layer Words: axo.Source {
 priv fn drop_count(move n: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move n) }
 
 pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    provide { axo.Host, Told, Words, std.os.Libc, axo.CUnixSockets, axo.Http } {
+    provide { axo.Host, Told, Words, std.os.Libc, Sockets, axo.Http } {
         let case = std.json.Value.parse(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?
         let api = match case.get_view("create") { .Some(v) => axo.create(config(v)), .None => axo.create() }
         if case.get_view("interceptors") is .Some(v) { attach(mut api, v) }
