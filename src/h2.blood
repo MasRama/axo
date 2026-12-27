@@ -1,0 +1,217 @@
+/// HTTP/2: requests as streams of a connection. A connection carries one request at a time, so
+/// requests made at the same time have connections of their own.
+namespace axo
+
+/// Settings for `http_version: 2`.
+@derive(Copy)
+pub struct Http2 {
+    /// Milliseconds that a connection is kept after its last request.
+    pub session_timeout: u64 = 1000,
+}
+
+/// The HTTP/2 side of a connection, and what has come in on its stream.
+priv struct Talk {
+    conn: http.H2Conn,
+    stream: u32 = 0,
+    head: Option<Head> = .None,
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The response is complete.
+    ended: bool = false,
+    /// The server gave up on the stream, with this code.
+    reset: Option<u32> = .None,
+    /// The server leaves without looking at the stream.
+    ignored: bool = false,
+}
+
+priv fn uses_http2(config: Config) -> bool { (config.http_version ?? 1) == 2 }
+
+/// Headers that belong to a connection, which HTTP/2 has no place for.
+priv const HOP_HEADERS: str = " connection keep-alive proxy-connection transfer-encoding upgrade http2-settings ";
+
+priv fn check_http2(config: Config, headers: Headers) fails { Error } {
+    if config.proxy is .Some(.Server(_)) {
+        fail Error { code: .NotSupported, message: "HTTP/2 requests with a proxy are not supported" }
+    }
+    for h in headers.entries() {
+        let name = std.text.lower(h.name)
+        if h.disabled { continue }
+        if HOP_HEADERS.contains(" $name ") || name == "te" && std.text.join(h.values, ", ") != "trailers" {
+            fail Error { code: .BadConnectionHeader, message: "HTTP/1 Connection specific headers are forbidden: \"$name\"" }
+        }
+    }
+}
+
+/// Without a connection there is no stream either, and that is how Node puts it.
+priv fn no_stream(f: Fault, rules: Rules) -> Error {
+    if !(f is .Dial(_) | .Tls(_) | .NoAddress(_) | .BadName(_)) { return explain(f, rules, .None) }
+    let why = explain(f, rules, .None)
+    Error { code: .StreamCanceled, message: "The pending stream has been canceled (caused by: ${why.message})" }
+}
+
+priv fn protocol_error(e: http.H2Error) -> Fault {
+    if e.stream != 0 { return stream_error(e.code.to_u32()) }
+    .Given(Error { code: .Http2, message: "Protocol error" })
+}
+
+priv const RESETS: [str; 14] = [
+    "NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR", "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR",
+    "REFUSED_STREAM", "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM", "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED",
+];
+priv fn stream_error(code: u32) -> Fault {
+    let name = if code < 14 { "NGHTTP2_${RESETS[code.to_u64()]}" } else { "$code" }
+    .Given(Error { code: .StreamFailed, message: "Stream closed with error code $name" })
+}
+
+/// Opens a stream for a request. The first one on a connection also starts HTTP/2 on it.
+fn Sock.open_stream(mut s: Sock, to: Target, method: http.Method, headers: Headers, length: Option<u64>, ends: bool, limit: Limit)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let host = headers.get("Host") ?? Target.authority(to)
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", method.name()), http.H2Field.new(":scheme", to.scheme),
+        http.H2Field.new(":authority", host), http.H2Field.new(":path", to.path),
+    ]
+    for h in headers.entries() {
+        let name = std.text.lower(h.name)
+        if h.disabled || name is "host" | "content-length" { continue }
+        for value in h.values { fields.push(http.H2Field.new(name, wire_value(value))) }
+    }
+    if length is .Some(n) { fields.push(http.H2Field.new("content-length", "$n")) }
+
+    let out = std.bytes.Bytes.new()
+    let conn = match move (std.mem.replace(mut s.talk, .None)) {
+        .Some(t) => { let Talk { conn, .. } = move t; conn },
+        .None => http.H2Conn.open(.Client, http.H2Config.streaming(), mut out),
+    }
+    let stream = match try conn.open_stream(move fields, ends, mut out) { .Ok(id) => id, .Err(e) => fail protocol_error(e) }
+    s.talk = .Some(Talk { conn, stream })
+    Sock.write(mut s, out, limit)?
+}
+
+/// Takes in what the server sent, waiting for it if nothing is there, and answers what needs an answer.
+fn Sock.listen(mut s: Sock, limit: Limit) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    if s.rx.len() == 0 && !Sock.fill(mut s, limit)? { fail .Hangup }
+    let got = Sock.take(mut s, s.rx.len())
+    let t = std.mem.replace(mut s.talk, .None) ?? fail .Hangup
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let broken: Option<Fault> = .None
+    loop {
+        match try t.conn.receive_stream(got, mut at, mut out) {
+            .Ok(.Some(event)) => Talk.hear(mut t, event),
+            .Ok(.None) => break,
+            .Err(e) => { broken = .Some(protocol_error(e)); break },
+        }
+    }
+    s.talk = .Some(t)
+    let told: Result<(), Fault> = if out.len() > 0 { try Sock.write(mut s, out, limit) } else { .Ok(()) }
+    if broken is .Some(f) { fail f.clone() }
+    if told is .Err(e) { fail e.clone() }
+}
+
+fn Talk.hear(mut t: Talk, event: http.H2StreamEvent) {
+    match event {
+        .Headers { stream, headers, end_stream } if stream == t.stream => {
+            t.head = .Some(head_of(headers))
+            t.ended = end_stream
+        },
+        .Data { stream, bytes, end_stream } if stream == t.stream => {
+            t.body.push_bytes(bytes)
+            t.ended = end_stream
+        },
+        .Trailers { stream, .. } if stream == t.stream => t.ended = true,
+        .Reset { stream, code } if stream == t.stream => if !t.ended { t.reset = .Some(code) },
+        .GoAway { last, .. } => if last < t.stream { t.ignored = true },
+        _ => {},
+    }
+}
+
+priv fn head_of(fields: Vec<http.H2Field>) -> Head {
+    let headers = Headers.new()
+    let status: u16 = 0
+    for f in fields {
+        let name = latin1(f.name)
+        let value = latin1(f.value)
+        if name == ":status" { status = (whole_number(value) ?? 0).to_u16() }
+        else if !(SINGLE.contains(" $name ") && headers.has(name)) { add_header(mut headers, name, value) }
+    }
+    Head { status, reason: "", headers, framing: .Empty, keep: true }
+}
+
+/// Why nothing more will come on the stream, if that is so.
+fn Talk.failure(t: Talk) -> Option<Fault> {
+    if t.ended { return .None }
+    if t.reset is .Some(code) { return .Some(stream_error(code)) }
+    if t.ignored { .Some(.Hangup) } else { .None }
+}
+
+/// Sends a piece of the body once the server has room for it. `last` ends the body.
+fn Sock.speak(mut s: Sock, bytes: [u8], last: bool, limit: Limit) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let t = std.mem.replace(mut s.talk, .None) ?? fail .Hangup
+    let out = std.bytes.Bytes.new()
+    // A server that has answered in full does not want the rest.
+    let sent: Result<(), http.H2Error> = if t.ended || t.reset.is_some() { .Ok(()) } else { try t.conn.send_data(t.stream, bytes, last, mut out) }
+    s.talk = .Some(t)
+    if sent is .Err(e) { fail protocol_error(e) }
+    if out.len() > 0 { Sock.write(mut s, out, limit)? }
+    loop {
+        match s.talk {
+            .Some(t) => {
+                if Talk.failure(t) is .Some(f) { fail f }
+                if t.ended || t.conn.queued_out(t.stream) == 0 { return }
+            },
+            .None => return,
+        }
+        Sock.listen(mut s, limit)?
+    }
+}
+
+/// The head of the answer.
+fn Sock.hear_head(mut s: Sock, limit: Limit) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    loop {
+        if s.talk is .Some(t) {
+            if t.head is .Some(head) { return head.clone() }
+            if Talk.failure(t) is .Some(f) { fail f }
+        }
+        Sock.listen(mut s, limit)?
+    }
+}
+
+/// The next piece of the answer's body; `None` at its end.
+fn Sock.hear_body(mut s: Sock, limit: Limit) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    loop {
+        let t = std.mem.replace(mut s.talk, .None) ?? fail .Cut
+        if t.body.len() > 0 {
+            let piece = t.body.view_of().to_vec()
+            t.body = std.bytes.Bytes.new()
+            // Only now may the server send as much again.
+            let out = std.bytes.Bytes.new()
+            let freed = try t.conn.release_stream_capacity(t.stream, piece.len(), mut out)
+            s.talk = .Some(t)
+            if freed is .Err(e) { fail protocol_error(e) }
+            if out.len() > 0 { Sock.write(mut s, out, limit)? }
+            return .Some(piece)
+        }
+        let ended = t.ended
+        let failure = Talk.failure(t)
+        s.talk = .Some(t)
+        if ended { return .None }
+        if failure is .Some(f) { fail f.clone() }
+        match try Sock.listen(mut s, limit) {
+            .Ok(_) => {},
+            .Err(.Hangup) => fail .Cut,
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Whether the connection can take another request.
+fn Sock.is_spare(mut s: Sock) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    // Between requests a server may still send settings and pings.
+    while s.talk.is_some() && !s.ended && !Sock.is_quiet(mut s) {
+        if (try Sock.listen(mut s, Limit { until: .Some(std.sys.Clock.now() + 1_000_000) })) is .Err(_) { return false }
+    }
+    match s.talk {
+        .Some(t) => !s.ended && !t.conn.draining() && t.conn.active() == 0,
+        .None => Sock.is_quiet(mut s),
+    }
+}

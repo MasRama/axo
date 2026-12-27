@@ -41,7 +41,9 @@ priv struct Sock {
     line: Line,
     poll: std.sys.Poller,
     events: Vec<std.sys.PollEvent>,
+    /// TLS agreed on HTTP/2.
     h2: bool = false,
+    talk: Option<Talk> = .None,
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     ended: bool = false,
 }

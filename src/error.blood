@@ -56,6 +56,14 @@ pub enum Code {
     BadEncoding,
     BadChunk,
     HeaderOverflow,
+    /// HTTP/2: the connection could not be made, so the request was never sent.
+    StreamCanceled,
+    /// HTTP/2: the server gave up on the request.
+    StreamFailed,
+    /// HTTP/2: a header that only HTTP/1 has, such as `Connection`.
+    BadConnectionHeader,
+    /// HTTP/2: what came back is something else.
+    Http2,
     /// Any other failure of the connection.
     Network,
 }
@@ -98,6 +106,10 @@ pub fn Code.text(c: Code) -> str {
         .BadEncoding => "HPE_INVALID_TRANSFER_ENCODING",
         .BadChunk => "HPE_INVALID_CHUNK_SIZE",
         .HeaderOverflow => "HPE_HEADER_OVERFLOW",
+        .StreamCanceled => "ERR_HTTP2_STREAM_CANCEL",
+        .StreamFailed => "ERR_HTTP2_STREAM_ERROR",
+        .BadConnectionHeader => "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
+        .Http2 => "ERR_HTTP2_ERROR",
         .Network => "ERR_NETWORK",
     }
 }

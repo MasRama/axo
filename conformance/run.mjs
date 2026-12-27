@@ -5,6 +5,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, openAsBlob, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -84,20 +85,23 @@ async function serve(test) {
     const answer = () => {
       const reply = replies[Math.min(seen.length, replies.length - 1)];
       seen.push({ method: req.method, target: req.url, headers: req.rawHeaders, body: Buffer.concat(chunks) });
-      if (reply.drop) return req.socket.destroy();
+      if (reply.drop) return version2 ? req.stream.session.destroy() : req.socket.destroy();
+      if (reply.reset !== undefined) return req.stream.close(reply.reset);
       if (reply.raw) return req.socket.end(Buffer.from(reply.raw, 'latin1'));
       setTimeout(async () => {
         const body = reply.body ?? '';
         res.sendDate = false;
         const headers = JSON.parse(JSON.stringify(reply.headers ?? {}).replaceAll('@base', base).replaceAll('@other', other).replaceAll('@host', base.split('//')[1]));
         if (reply.reason) res.statusMessage = reply.reason;
-        for (let i = 0; i < (reply.early ?? 0); i++) res.writeProcessing();
+        if (reply.leave) req.stream.session.goaway();
+        for (let i = 0; i < (reply.early ?? 0); i++) { if (version2) res.writeEarlyHints({ link: '</a.css>; rel=preload' }); else res.writeProcessing(); }
         res.writeHead(reply.status ?? 200, headers);
         if (reply.pieces) {
           for (const piece of reply.pieces) { res.write(piece); await new Promise((r) => setTimeout(r, reply.gap ?? 5)); }
           return res.end();
         }
-        if (reply.stall) res.write(body);
+        if (reply.breaks) { res.write(body); setTimeout(() => req.stream.close(reply.breaks), 30); }
+        else if (reply.stall) res.write(body);
         else if (reply.cut) { res.write(body); setTimeout(() => res.destroy(), 20); } else res.end(body);
       }, reply.delay ?? 0);
     };
@@ -106,10 +110,18 @@ async function serve(test) {
     req.on('error', () => {});
     req.on('end', answer);
   };
-  const secure = test.server === 'https' || test.server === 'https-other';
-  const server = secure ? https.createServer(test.server === 'https' ? certs.good : certs.other, handler) : http.createServer(handler);
+  const secure = ['https', 'https-other', 'http2s'].includes(test.server);
+  const version2 = test.server === 'http2' || test.server === 'http2s';
+  const server = version2 ? (secure ? http2.createSecureServer(certs.good, handler) : http2.createServer(handler))
+    : secure ? https.createServer(test.server === 'https' ? certs.good : certs.other, handler) : http.createServer(handler);
   let connections = 0;
   server.on(secure ? 'secureConnection' : 'connection', () => { connections++; });
+  const sessions = new Set();
+  if (version2) {
+    server.on('session', (s) => { sessions.add(s); s.on('error', () => {}); s.on('close', () => sessions.delete(s)); });
+    server.on('stream', (s) => s.on('error', () => {}));
+    server.on('sessionError', () => {});
+  }
   const socket = join(scratch, `${++sockets}.sock`);
   await new Promise((ready) => (test.server === 'unix' ? server.listen(socket, ready) : server.listen(0, '127.0.0.1', ready)));
   const port = test.server === 'unix' ? 65000 : server.address().port;
@@ -121,7 +133,7 @@ async function serve(test) {
   return {
     base, port, socket, seen, proxied, proxy: proxy?.port,
     connections: () => connections,
-    close: () => { proxy?.close(); server.closeAllConnections(); server.close(); },
+    close: () => { proxy?.close(); for (const s of sessions) s.destroy(); server.closeAllConnections?.(); server.close(); },
   };
 }
 
@@ -132,6 +144,7 @@ async function fromJson(config = {}, events = {}) {
   const d = c.data;
   if (d?.['@file']) c.data = await openAsBlob(d['@file']);
   if (d?.['@source']) c.data = Readable.from(d['@source'].split(' ').map((w) => Buffer.from(w)), { objectMode: false });
+  if (c.ca && c.httpVersion === 2) { c.http2Options = { ...c.http2Options, ca: c.ca }; delete c.ca; }
   if (c.ca) { c.httpsAgent = new https.Agent({ ca: c.ca, keepAlive: true }); delete c.ca; }
   if (c.lookup) c.lookup = (host, options, done) => (options.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4));
   if (c.beforeRedirect === 'stop') c.beforeRedirect = () => stop('redirect refused');
@@ -184,7 +197,8 @@ async function withAxios(test) {
   };
   const show = async (r) => ({
     status: r.status,
-    statusText: r.statusText,
+    // HTTP/2 has no reason phrase, and a `str` is never undefined.
+    statusText: r.statusText ?? '',
     headers: { ...r.headers.toJSON?.() ?? r.headers },
     data: Buffer.isBuffer(r.data) ? { '@hex': r.data.toString('hex') } : r.data instanceof Readable ? await drain(r.data) : (r.data ?? null),
     // Not part of axios's API, so it is compared without the credentials, and only where Node has it.
@@ -220,7 +234,7 @@ function withAxo(test) {
     const child = spawn(binary, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...test.env } });
     let out = '';
     let err = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('close', () => {
@@ -274,7 +288,10 @@ async function observe(test, client) {
     const before = { ...process.env };
     if (client === withAxios) Object.assign(process.env, filled.env);
     const start = Date.now();
-    const result = await client(filled);
+    // Some failures of HTTP/2 never reach the caller of axios.
+    let bell;
+    const result = await Promise.race([client(filled), new Promise((r) => { bell = setTimeout(r, 6000, { hangs: true }); })]);
+    clearTimeout(bell);
     const took = Date.now() - start;
     if (client === withAxios) for (const name of Object.keys(filled.env ?? {})) { if (name in before) process.env[name] = before[name]; else delete process.env[name]; }
     const seen = { sent: server.seen.map(wire), connections: server.connections(), ...result };
@@ -321,7 +338,7 @@ const work = async (queue) => {
     results[i] = { theirs, found: differences(theirs, ours) };
   }
 };
-await Promise.all(Array.from({ length: 4 }, () => work(together)));
+await Promise.all(Array.from({ length: 8 }, () => work(together)));
 await work(alone);
 
 const count = { same: 0, known: 0, wrong: 0 };

@@ -146,6 +146,7 @@ priv fn config(v: std.json.Value) -> axo.Config {
         },
         socket_path: text(v, "socketPath"),
         allowed_socket_paths: match v.get_view("allowedSocketPaths") { .Some(s) => .Some(strings(s)), .None => .None },
+        http_version: match number(v, "httpVersion") { .Some(n) => .Some(n.to_u8()), .None => .None },
         family: match number(v, "family") { .Some(n) => if n == 4 { .Some(.V4) } else { .Some(.V6) }, .None => .None },
         lookup: if text(v, "lookup").is_some() { .Some(always_local) } else { .None },
         ca: text(v, "ca"),

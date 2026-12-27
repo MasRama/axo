@@ -115,6 +115,9 @@ pub struct Config {
     pub socket_path: Option<str> = .None,
     /// The only values `socket_path` may have. Default: any.
     pub allowed_socket_paths: Option<Vec<str>> = .None,
+    /// `1`, the default, or `2`. HTTP/2 follows no redirects and goes through no proxy, as in axios.
+    pub http_version: Option<u8> = .None,
+    pub http2_options: Option<Http2> = .None,
     pub family: Option<Family> = .None,
     /// Gives the addresses of a host, instead of the resolver of the system.
     pub lookup: Option<fn(str) -> Vec<str>> = .None,
@@ -164,6 +167,8 @@ pub fn Config.merge(defaults: Config, request: Config) -> Config {
         proxy: pick(defaults.proxy, request.proxy),
         socket_path: pick(defaults.socket_path, request.socket_path),
         allowed_socket_paths: pick(defaults.allowed_socket_paths, request.allowed_socket_paths),
+        http_version: pick(defaults.http_version, request.http_version),
+        http2_options: pick(defaults.http2_options, request.http2_options),
         family: pick(defaults.family, request.family),
         lookup: pick(defaults.lookup, request.lookup),
         ca: pick(defaults.ca, request.ca),
