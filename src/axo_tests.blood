@@ -65,3 +65,44 @@ test "an address without a network" {
     assert Target.href(target("http://u%40x:p@Host.test/a/../b?q='#f")?) == "http://host.test/b?q=%27"
     assert Target.href(target("https://a.test/", "q='")?) == "https://a.test/?q='"
 }
+
+test "header lines become headers and back" {
+    let h = Headers.parse("Content-Type: text/html; charset=utf-8\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-List: 1\r\nX-List: 2\r\nContent-Type: other\r\nno header")
+    assert h.get("content-type") == .Some("text/html; charset=utf-8")
+    assert h.get_set_cookie() == ["a=1", "b=2"]
+    assert h.to_json().encode() == "{\"content-type\":\"text/html; charset=utf-8\",\"set-cookie\":[\"a=1\",\"b=2\"],\"x-list\":\"1, 2\"}"
+    h.normalize()
+    assert h.to_text() == "Content-Type: text/html; charset=utf-8\nSet-Cookie: a=1,b=2\nX-List: 1, 2"
+    assert h.tokens("Content-Type") == [("text/html", .None), ("charset", .Some("utf-8"))]
+    assert h.delete_where { name, _ => name.starts_with("X-") } && !h.has("X-List")
+    let more = h.concat(headers([("Accept", "*/*")]))
+    assert more.has("Accept") && !h.has("Accept")
+}
+
+test "nested values become form fields and back" {
+    let value = std.json.Value.parse("{\"user\":{\"name\":\"Ada\"},\"ids\":[1,2]}")?
+    let form = to_form_data(value)?
+    let names: Vec<str> = []
+    for part in form.parts() { names.push(part.name.clone()) }
+    assert names == ["user[name]", "ids[]", "ids[]"]
+    assert form_to_json(form).encode() == "{\"user\":{\"name\":\"Ada\"},\"ids\":[\"1\",\"2\"]}"
+}
+
+test "a failure for the log hides what it is told to" {
+    provide { Answer(status.UNAUTHORIZED, "{\"token\":\"t\"}") } {
+        let e = match try get("https://api.test/", auth: .Some(Auth { username: "u", password: "p" }), redact: .Some(["Password", "token"]), serialize_error_response: .Some(true)) {
+            .Ok(_) => fail std.NotFound {},
+            .Err(e) => e.clone(),
+        }
+        let log = e.to_json().encode()
+        assert log.contains("\"username\":\"u\",\"password\":\"[REDACTED ****]\"")
+        assert log.contains("\"data\":{\"token\":\"[REDACTED ****]\"}")
+    }
+}
+
+test "a stream needs its adapter, and an own source is sent" {
+    provide { Answer(200, "") } {
+        assert Stream { id: 9 }.text()? == ""
+        assert (try post("https://api.test/", .Source("upload"))) is .Ok(_)
+    }
+}
