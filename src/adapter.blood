@@ -1,0 +1,197 @@
+/// Where requests leave the program, and what `main` provides for them.
+namespace axo
+
+/// Sends one request: the `adapter` of axios. `axo.Http` does it for real. A layer of your own can
+/// answer without a network in tests, or stand in front of `axo.Http` to retry, log or sign.
+pub shareable service Adapter {
+    /// `config` holds the request after interceptors and `transform_request`, with its body as
+    /// `.Empty`, `.Bytes`, `.File`, `.Stream` or `.Source`. The answer may have any status; its
+    /// `data` is `.Bytes` or `.Stream`, before `transform_response`.
+    fn send(config: Config) -> Response fails { Error };
+    /// The next piece of a streamed body.
+    fn read(stream: Stream) -> Option<Vec<u8>> fails { Error } { let _ = stream; .None }
+    /// Gives up on a streamed body.
+    fn close(stream: Stream) { let _ = stream }
+}
+
+/// What a program needs for live requests: `provide { axo.Live } { .. }` in `main`.
+pub bundle Live = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, SystemVariables, AbortSet, Quiet, NoSource, NoUnixSockets, Http }
+
+/// For `socket_path`: `provide { axo.LiveUnix, std.os.Libc, axo.CUnixSockets } { .. }`. Such a
+/// program must say `ffi: Ffi {}` in its `package.blood`.
+pub bundle LiveUnix = { Host, Quiet, NoSource, Http }
+
+/// `axo.Live` without the parts a program may want to bring itself:
+/// `provide { axo.Host, MyProgress, axo.NoSource, axo.NoUnixSockets, axo.Http } { .. }`.
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, SystemVariables, AbortSet }
+
+/// Real requests over HTTP/1.1 and HTTP/2, with connections kept for the next request to the same
+/// place.
+pub layer Http: Adapter needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, Variables, UnixSockets, Events, Source, Aborts,
+} {
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool.new())
+    defer shut(move pool)
+    fn send(config: Config) -> Response fails { Error } { perform(pool, config)? }
+    fn read(stream: Stream) -> Option<Vec<u8>> fails { Error } { read_stream(pool, stream)? }
+    fn close(stream: Stream) { close_stream(pool, stream) }
+}
+
+/// Connections without a request, and bodies that are being read.
+priv struct Pool { next: u64, idle: Vec<Idle>, open: Vec<Exchange>, roots: Option<tls.TrustStore> }
+priv struct Idle { key: str, since: u64, sock: Sock }
+
+fn Pool.new() -> Pool { Pool { next: 1, idle: Vec.new_linear<Idle>(), open: Vec.new_linear<Exchange>(), roots: .None } }
+
+/// Node closes a connection that was not used for this long.
+priv const IDLE_NS: u64 = 5_000_000_000;
+priv const MAX_IDLE: u64 = 64;
+
+priv fn shut(move pool: std.sync.Mutex<Pool>) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { idle, open, .. } = std.sync.Mutex.into_inner(move pool)
+    idle.drain_with { move i => drop_idle(move i) }
+    open.drain_with { move x => Exchange.close(move x) }
+}
+priv fn drop_idle(move i: Idle) needs { std.sys.Net, std.sys.Poll } {
+    let Idle { sock, .. } = move i
+    Sock.close(move sock)
+}
+
+/// A kept connection to `key` that still works.
+priv fn take_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Sock> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    loop {
+        let found: Option<Idle> = pool.with { mut p =>
+            match (p.idle.find_index { i => i.key == key }) { .Some(at) => p.idle.try_remove(at), .None => .None }
+        }
+        match move found {
+            .None => return .None,
+            .Some(i) => {
+                let Idle { since, sock, .. } = move i
+                if std.sys.Clock.now() - since < IDLE_NS && Sock.is_quiet(mut sock) { return .Some(sock) }
+                Sock.close(move sock)
+            },
+        }
+    }
+}
+
+priv fn keep(pool: std.sync.Mutex<Pool>, key: str, move sock: Sock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let i = Idle { key: key.clone(), since: std.sys.Clock.now(), sock }
+    let old: Option<Idle> = pool.with { mut p =>
+        p.idle.push(move i)
+        if p.idle.len() > MAX_IDLE { p.idle.try_remove(0) } else { .None }
+    }
+    match move old { .Some(o) => drop_idle(move o), .None => {} }
+}
+
+priv fn read_stream(pool: std.sync.Mutex<Pool>, stream: Stream) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Error } {
+    // It is out of the pool while it is read, so other requests never wait for it.
+    let found: Option<Exchange> = take_open(pool, stream)
+    match move found {
+        .None => .None,
+        .Some(x) => match try Exchange.next(mut x) {
+            .Ok(.Some(piece)) => { pool.with { mut p => p.open.push(move x) }; .Some(piece) },
+            .Ok(.None) => { finish(pool, move x); .None },
+            .Err(e) => {
+                let why = explain(e, x.rules, .None)
+                Exchange.close(move x)
+                fail why
+            },
+        },
+    }
+}
+
+priv fn close_stream(pool: std.sync.Mutex<Pool>, stream: Stream) needs { std.sys.Net, std.sys.Poll } {
+    match move (take_open(pool, stream)) { .Some(x) => Exchange.close(move x), .None => {} }
+}
+
+priv fn take_open(pool: std.sync.Mutex<Pool>, stream: Stream) -> Option<Exchange> {
+    pool.with { mut p => match (p.open.find_index { x => x.id == stream.id }) { .Some(at) => p.open.try_remove(at), .None => .None } }
+}
+
+/// Keeps the connection of a body that was read to its end, if it can take another request.
+priv fn finish(pool: std.sync.Mutex<Pool>, move x: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Exchange { key, sock, keep: again, .. } = move x
+    if again { keep(pool, key, move sock) } else { Sock.close(move sock) }
+}
+
+/// The body of one response, on its way in.
+priv struct Exchange {
+    id: u64,
+    key: str,
+    sock: Sock,
+    keep: bool,
+    body: Body,
+    unpack: Unpack,
+    meter: Meter,
+    pace: Pace,
+    given: u64 = 0,
+    rules: Rules,
+}
+
+/// What a config says about reading a body.
+priv struct Late { clarify: bool, message: str }
+priv struct Rules { max: u64, timeout: u64, late: Late, signal: Option<Signal> }
+
+fn Rules.of(config: Config) -> Rules {
+    let flags = config.transitional ?? Transitional {}
+    let ms = config.timeout ?? 0
+    Rules {
+        max: config.max_content_length ?? NO_LIMIT,
+        timeout: ms,
+        late: Late { clarify: flags.clarify_timeout_error, message: config.timeout_error_message.clone() ?? "timeout of ${ms}ms exceeded" },
+        signal: config.signal,
+    }
+}
+
+fn Exchange.close(move x: Exchange) needs { std.sys.Net, std.sys.Poll } {
+    let Exchange { sock, .. } = move x
+    Sock.close(move sock)
+}
+
+/// The next piece of the body, decompressed.
+fn Exchange.next(mut x: Exchange) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Fault } {
+    let max = x.rules.max
+    while !x.body.done {
+        let limit = quiet_limit(x.rules)
+        let out: Vec<u8> = []
+        match Body.next(mut x.body, mut x.sock, limit)? {
+            .Some(piece) => {
+                pass(mut x.pace, mut x.meter, piece.len(), limit)?
+                Unpack.push(mut x.unpack, piece, mut out, max - x.given)?
+            },
+            .None => {},
+        }
+        if x.body.done {
+            if Meter.finish(mut x.meter, std.sys.Clock.now()) is .Some(event) { Events.progress(event) }
+            Unpack.finish(x.unpack, mut out, max - x.given)?
+        }
+        x.given += out.len()
+        if x.given > max { fail .TooLong }
+        if !out.is_empty() { return .Some(out) }
+    }
+    .None
+}
+
+/// A body may take as long as it wants, as long as something keeps coming.
+priv fn quiet_limit(rules: Rules) -> Limit needs { std.sys.Clock } {
+    Limit { until: if rules.timeout > 0 { .Some(std.sys.Clock.now() + rules.timeout * 1_000_000) } else { .None }, signal: rules.signal }
+}
+
+/// Counts `n` bytes and holds them to the speed they may have.
+priv fn pass(mut pace: Pace, mut meter: Meter, n: u64, limit: Limit) needs { std.sys.Clock, Events, Aborts } fails { Fault } {
+    let left = n
+    while left > 0 {
+        let now = std.sys.Clock.now()
+        match Pace.turn(mut pace, left, now) {
+            .Go(bytes) => {
+                left -= bytes
+                if Meter.add(mut meter, bytes, now) is .Some(event) { Events.progress(event) }
+            },
+            .Wait(ns) => {
+                if limit.signal is .Some(s) && Aborts.is_aborted(s) || std.tasks.scope_cancelled() { fail .Canceled }
+                std.sys.Clock.sleep(std.time.nanos(ns))
+            },
+        }
+    }
+}

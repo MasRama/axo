@@ -7,8 +7,6 @@ import zlib from 'node:zlib';
 const url = '@base/items';
 const json = (value, more = {}) => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value), ...more });
 const to = (location, status = 302) => ({ status, headers: { Location: location } });
-const refused = "Blood's transport refuses characters that no address may hold, so axo escapes them";
-const untyped = "Blood's transport calls a body without a type `application/octet-stream`";
 const query = (name, params, paramsSerializer) => ({ name: `params: ${name}`, config: { url, params, ...(paramsSerializer && { paramsSerializer }) } });
 const nested = (depth) => (depth ? { a: nested(depth - 1) } : 1);
 
@@ -17,9 +15,9 @@ export default [
   ...['get', 'delete', 'head', 'options'].map((call) => ({ name: `method: ${call}`, call, config: { url } })),
   ...['post', 'put', 'patch', 'query'].map((call) => ({ name: `method: ${call} with an object`, call, config: { url, data: { a: 1 } } })),
   ...['post', 'put', 'patch'].map((call) => ({ name: `method: ${call} without data`, call, config: { url } })),
-  { name: 'method: query without data', call: 'query', config: { url }, known: "Blood's transport leaves out `Content-Length: 0`" },
-  { name: 'method: query with text', call: 'query', config: { url, data: 'x' }, known: untyped },
-  { name: 'method: delete with text', call: 'delete', config: { url, data: 'x' }, known: untyped },
+  { name: 'method: query without data', call: 'query', config: { url } },
+  { name: 'method: query with text', call: 'query', config: { url, data: 'x' } },
+  { name: 'method: delete with text', call: 'delete', config: { url, data: 'x' } },
   { name: 'method: get by default', config: { url } },
   { name: 'method: from the config', config: { url, method: 'PUT', data: 'x' } },
   { name: 'method: from the instance', create: { method: 'post' }, config: { url, data: 'x' } },
@@ -39,8 +37,8 @@ export default [
   { name: 'url: not an address', config: { url: '/relative' } },
   { name: 'url: bad port', config: { url: 'http://127.0.0.1:99999/' } },
   { name: 'url: spaces and unicode', config: { url: '@base/a b/ü?q=ö x&r="<>' } },
-  { name: 'url: braces, pipes and quotes', config: { url: "@base/{a}|b'c^d?{a}|b'c^d" }, known: refused },
-  { name: 'url: brackets', config: { url: '@base/a[1]?x[]=1&y[b]=2' }, known: refused },
+  { name: 'url: braces, pipes and quotes', config: { url: "@base/{a}|b'c^d?{a}|b'c^d" } },
+  { name: 'url: brackets', config: { url: '@base/a[1]?x[]=1&y[b]=2' } },
   { name: 'url: upper case host and scheme', config: { url: 'HTTP://LOCALHOST:@port/A' } },
   { name: 'url: existing escapes stay', config: { url: '@base/a%20b%2Fc?x=%41' } },
   { name: 'url: dot segments', config: { url: '@base/a/./b/../c/.' } },
@@ -91,7 +89,7 @@ export default [
   { name: 'headers: merged, last one wins', create: { headers: { 'X-A': '1', 'X-B': '1' } }, config: { url, headers: { 'x-a': '2', 'X-C': '3' } } },
   { name: 'headers: defaults replaced', config: { url, headers: { Accept: 'text/csv', 'user-agent': 'mine', 'accept-encoding': 'identity' } } },
   { name: 'headers: Accept-Encoding disabled', config: { url, headers: { 'Accept-Encoding': false } } },
-  { name: 'headers: defaults disabled', config: { url, headers: { 'User-Agent': false, 'Accept-Encoding': false } }, known: "Blood's transport sends `User-Agent: blood` when there is none" },
+  { name: 'headers: defaults disabled', config: { url, headers: { 'User-Agent': false, 'Accept-Encoding': false } } },
   { name: 'headers: control characters are removed', config: { url, headers: { 'X-A': 'a\r\nInjected: yes', 'X-B': '  b\t' } } },
   { name: 'headers: number and boolean', config: { url, headers: { 'X-N': 5, 'X-T': true } } },
   { name: 'headers: own content type', call: 'post', config: { url, data: 'a,b', headers: { 'content-type': 'text/csv' } } },
@@ -127,6 +125,18 @@ export default [
   { name: 'form: postForm with a form', call: 'postForm', config: { url, data: { '@form': [['a', '1']] } } },
   { name: 'data: at maxBodyLength', call: 'post', config: { url, data: '12345', maxBodyLength: 5 } },
   { name: 'data: over maxBodyLength', call: 'post', config: { url, data: '123456', maxBodyLength: 5 } },
+  { name: 'data: file', call: 'post', file: 'from disk', config: { url, data: { '@file': '@upload' } } },
+  { name: 'data: empty file', call: 'post', file: '', config: { url, data: { '@file': '@upload' } } },
+  { name: 'data: file with a type', call: 'put', file: '{}', config: { url, data: { '@file': '@upload' }, headers: { 'Content-Type': 'text/x' } } },
+  { name: 'data: file through a redirect', call: 'post', file: 'again', config: { url, data: { '@file': '@upload' } }, reply: [to('/next', 308), {}] },
+  { name: 'data: file over maxBodyLength', call: 'post', file: '123456', config: { url, data: { '@file': '@upload' }, maxBodyLength: 5 } },
+  { name: 'data: stream', call: 'post', config: { url, data: { '@source': 'one two three' } } },
+  { name: 'data: stream with a length', call: 'post', config: { url, data: { '@source': 'one two three' }, headers: { 'Content-Length': '11' } } },
+  { name: 'data: stream through a redirect', call: 'post', config: { url, data: { '@source': 'one two three' } }, reply: [to('/next', 307), {}] },
+  { name: 'data: stream dropped by a redirect', call: 'post', config: { url, data: { '@source': 'one two three' } }, reply: [to('/next', 302), {}] },
+  { name: 'data: stream over maxBodyLength', call: 'post', config: { url, data: { '@source': 'one two three' }, maxBodyLength: 7 }, anySent: true, anyConnections: true },
+  { name: 'data: large', call: 'post', config: { url, data: 'x'.repeat(300000) } },
+  { name: 'data: answered before it was read', call: 'post', config: { url, data: 'x'.repeat(200000) }, reply: { deaf: true, status: 413, body: 'too much' }, anySent: true },
   { name: 'data: transformRequest', call: 'post', config: { url, data: 'abc', transformRequest: 'upper' } },
 
   // Responses
@@ -159,10 +169,49 @@ export default [
   { name: 'response: over maxContentLength', config: { url, maxContentLength: 5 }, reply: { body: 'abcdef' } },
   { name: 'response: maxContentLength counts after decompression', config: { url, maxContentLength: 50 }, compressed: { type: 'gzip', body: zlib.gzipSync('a'.repeat(1000)).toString('base64') } },
 
+  { name: 'response: zstd', config: { url }, compressed: { type: 'zstd', body: zlib.zstdCompressSync('{"packed":true}').toString('base64') } },
+  { name: 'response: zstd is asked for when advertised', config: { url, transitional: { advertiseZstdAcceptEncoding: true } } },
+  { name: 'response: unknown encoding', config: { url }, reply: { headers: { 'Content-Encoding': 'rot13' }, body: 'nop' } },
+  { name: 'response: chunked', config: { url }, reply: { pieces: ['{"a"', ':1', '}'] } },
+  { name: 'response: until the connection closes', config: { url }, reply: { raw: 'HTTP/1.1 200 Fine\r\nX-A: 1\r\n\r\nall of it' } },
+  { name: 'response: HTTP/1.0', config: { url }, reply: { raw: 'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok' } },
+  { name: 'response: no reason', config: { url }, reply: { raw: 'HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok' } },
+  { name: 'response: repeated headers', config: { url }, reply: { raw: 'HTTP/1.1 200 OK\r\nServer: a\r\nServer: b\r\nX-A: 1\r\nx-a: 2\r\nContent-Type: text/plain\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n' } },
+  { name: 'response: headers in latin-1', config: { url }, reply: { raw: 'HTTP/1.1 200 D\xe9j\xe0\r\nX-A: caf\xe9\r\nContent-Length: 0\r\n\r\n' } },
+  { name: 'response: 102 first', config: { url }, reply: { early: 2, body: 'x' } },
+  { name: 'response: not HTTP', config: { url }, reply: { raw: 'SSH-2.0-OpenSSH_9.6\r\n' } },
+  { name: 'response: bad header', config: { url }, reply: { raw: 'HTTP/1.1 200 OK\r\nBad Header: 1\r\nContent-Length: 0\r\n\r\n' }, anyMessage: true },
+  { name: 'response: head that is too large', config: { url }, reply: { raw: `HTTP/1.1 200 OK\r\nX-A: ${'a'.repeat(20000)}\r\n\r\n` }, anyMessage: true },
+  { name: 'response: two lengths', config: { url }, reply: { raw: 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n' }, anyMessage: true },
+  { name: 'response: two lengths, tolerated', config: { url, insecureHTTPParser: true }, reply: { raw: 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n' } },
+  { name: 'response: large', config: { url }, reply: { body: 'y'.repeat(500000) } },
+  ...['latin1', 'ascii', 'utf16le', 'base64', 'base64url', 'hex', 'utf8'].map((responseEncoding) => ({
+    name: `response: encoding ${responseEncoding}`, config: { url, responseEncoding, responseType: 'text' }, reply: { body: 'd\u00e9j\u00e0 vu?' },
+  })),
+
+  // Streams
+  { name: 'stream: whole', config: { url, responseType: 'stream' }, reply: { pieces: ['one ', 'two ', 'three'] } },
+  { name: 'stream: gzip', config: { url, responseType: 'stream' }, compressed: { type: 'gzip', body: zlib.gzipSync('streamed').toString('base64') } },
+  { name: 'stream: brotli', config: { url, responseType: 'stream' }, compressed: { type: 'br', body: zlib.brotliCompressSync('streamed').toString('base64') } },
+  { name: 'stream: empty', config: { url, responseType: 'stream' }, reply: { status: 204 } },
+  { name: 'stream: refused status', config: { url, responseType: 'stream' }, reply: { status: 404, body: 'none' } },
+  { name: 'stream: cut off', config: { url, responseType: 'stream' }, reply: { headers: { 'Content-Length': '100' }, body: 'part', cut: true } },
+  { name: 'stream: over maxContentLength', config: { url, responseType: 'stream', maxContentLength: 5 }, reply: { body: 'abcdef' } },
+  { name: 'stream: after a redirect', config: { url, responseType: 'stream' }, reply: [to('/next'), { body: 'there' }] },
+
+  // Progress and speed
+  { name: 'progress: download', progress: true, config: { url }, reply: { headers: { 'Content-Length': '5' }, body: 'abcde' } },
+  { name: 'progress: download of unknown size', progress: true, config: { url }, reply: { pieces: ['ab', 'cde'] } },
+  { name: 'progress: download counts what is on the wire', progress: true, config: { url }, compressed: { type: 'gzip', body: zlib.gzipSync('a'.repeat(5000)).toString('base64') } },
+  { name: 'progress: upload', progress: true, call: 'post', config: { url, data: 'x'.repeat(200000) } },
+  { name: 'progress: upload of a stream', progress: true, call: 'post', config: { url, data: { '@source': 'one two three' } } },
+  { name: 'rate: upload', call: 'post', atLeast: 400, config: { url, data: 'x'.repeat(3000), maxRate: [4000, 0] } },
+  { name: 'rate: download', atLeast: 400, config: { url, maxRate: [0, 4000] }, reply: { body: 'x'.repeat(3000) } },
+
   // Statuses
   ...Object.keys(STATUS_CODES).map(Number).filter((status) => status > 200 && ![205, 301, 302, 303, 307, 308].includes(status)).map((status) => ({ name: `status: ${status}`, config: { url }, reply: json({ message: 'm' }, { status }) })),
-  { name: 'status: 205 with a body', config: { url }, reply: json({ a: 1 }, { status: 205 }), known: "Blood's transport refuses a body where none may be" },
-  { name: 'status: own reason phrase', config: { url }, reply: { status: 299, reason: 'Fine' }, known: "Blood's transport does not pass on the reason phrase" },
+  { name: 'status: 205 with a body', config: { url }, reply: json({ a: 1 }, { status: 205 }) },
+  { name: 'status: own reason phrase', config: { url }, reply: { status: 299, reason: 'Fine' } },
   { name: 'status: any accepted', config: { url, validateStatus: 'any' }, reply: json({ e: 1 }, { status: 500 }) },
   { name: 'status: below 500 accepted', create: { validateStatus: 'below500' }, config: { url }, reply: { status: 404, body: 'x' } },
   { name: 'status: 200 refused', config: { url, validateStatus: 'only404' }, reply: { body: 'x' } },
@@ -194,6 +243,75 @@ export default [
   { name: 'redirect: keeps a file body', call: 'post', config: { url, data: { '@bytes': 'raw' } }, reply: [to('/next', 307), {}] },
   { name: 'redirect: to a protocol that is not supported', config: { url }, reply: to('ftp://127.0.0.1/x'), anyMessage: true },
 
+  { name: 'redirect: before each', config: { url, beforeRedirect: 'mark' }, reply: [to('/next'), { ...to('@other/last', 307), headers: { Location: '@other/last', 'X-Kind': 'k' } }, {}] },
+  { name: 'redirect: stopped by beforeRedirect', config: { url, beforeRedirect: 'stop' }, reply: [to('/next'), {}] },
+  { name: 'redirect: with a Host header', config: { url, headers: { Host: '@host' } }, reply: [to('/next'), {}] },
+  { name: 'redirect: proxy credentials are dropped', config: { url, headers: { 'Proxy-Authorization': 'Basic eA==' } }, reply: [to('/next'), {}] },
+  { name: 'redirect: braces and quotes', config: { url }, reply: [to("/a'{b}?c='{d}"), {}] },
+
+  // Connections
+  { name: 'connection: used again', times: 3, config: { url }, reply: { body: 'x' } },
+  { name: 'connection: used again after an error', times: 2, config: { url, validateStatus: 'any' }, reply: json({ e: 1 }, { status: 500 }) },
+  { name: 'connection: closed when the server says so', times: 2, config: { url }, reply: { headers: { Connection: 'close' }, body: 'x' } },
+  { name: 'connection: closed when the request says so', times: 2, config: { url, headers: { Connection: 'close' } }, reply: { body: 'x' } },
+  { name: 'connection: family 4', config: { url, family: 4 } },
+  { name: 'connection: own lookup', config: { url: 'http://far.test:@port/x', lookup: 'local' } },
+  { name: 'headers: bad name', config: { url, headers: { 'X A': '1' } } },
+  { name: 'headers: other alphabets are left out', config: { url, headers: { 'X-A': 'caf\u00e9 \u4f60 ok' } } },
+
+  // TLS
+  { name: 'https: trusted authority', server: 'https', config: { url, ca: '@authority' }, reply: json({ safe: true }) },
+  { name: 'https: used again', server: 'https', times: 2, config: { url, ca: '@authority' }, reply: json({ safe: true }) },
+  { name: 'https: by name', server: 'https', config: { url: 'https://localhost:@port/x', ca: '@authority' }, reply: { body: 'x'.repeat(100000) } },
+  { name: 'https: large upload', server: 'https', call: 'post', config: { url, ca: '@authority', data: 'z'.repeat(300000) } },
+  { name: 'https: unknown authority', server: 'https', config: { url }, anyConnections: true },
+  { name: 'https: certificate for another host', server: 'https-other', config: { url, ca: '@authority' }, anyMessage: true, anyConnections: true },
+  { name: 'https: spoken to a plain server', config: { url: 'https://@host/' }, anyMessage: true, anyConnections: true },
+  { name: 'https: redirect to it keeps nothing secret', server: 'https', config: { url, ca: '@authority', headers: { Authorization: 'Bearer x' } }, reply: [to('@other/next'), {}] },
+
+  // Proxies
+  { name: 'proxy: from the config', proxy: true, config: { url: '@base/a?b=c', proxy: { host: '127.0.0.1', port: '@proxyport' } }, reply: { body: 'x' } },
+  { name: 'proxy: with credentials', proxy: true, config: { url, proxy: { host: '127.0.0.1', port: '@proxyport', auth: { username: 'u', password: 'p' } } } },
+  { name: 'proxy: with empty credentials', proxy: true, config: { url, proxy: { host: '127.0.0.1', port: '@proxyport', auth: { username: '', password: '' } } } },
+  { name: 'proxy: post', proxy: true, call: 'post', config: { url, data: { a: 1 }, proxy: { host: '127.0.0.1', port: '@proxyport', protocol: 'http' } } },
+  { name: 'proxy: host only it knows', proxy: true, config: { url: 'http://far.test:@port/x', proxy: { host: '127.0.0.1', port: '@proxyport' } } },
+  { name: 'proxy: through a redirect', proxy: true, config: { url, proxy: { host: '127.0.0.1', port: '@proxyport', auth: { username: 'u', password: 'p' } } }, reply: [to('/next'), {}] },
+  { name: 'proxy: refuses', proxy: { refuse: 407 }, config: { url, proxy: { host: '127.0.0.1', port: '@proxyport' } } },
+  { name: 'proxy: over TLS', proxy: { secure: true }, config: { url, ca: '@authority', proxy: { host: '127.0.0.1', port: '@proxyport', protocol: 'https' } } },
+  { name: 'proxy: tunnel', proxy: true, server: 'https', config: { url, ca: '@authority', proxy: { host: '127.0.0.1', port: '@proxyport' } }, reply: { body: 'through' } },
+  { name: 'proxy: tunnel with credentials', proxy: true, server: 'https', config: { url, ca: '@authority', proxy: { host: '127.0.0.1', port: '@proxyport', auth: { username: 'u', password: 'p' } } } },
+  { name: 'proxy: tunnel used again', proxy: true, server: 'https', times: 2, config: { url, ca: '@authority', proxy: { host: '127.0.0.1', port: '@proxyport' } }, reply: { body: 'x' } },
+  { name: 'proxy: tunnel refused', proxy: { refuse: 403 }, server: 'https', config: { url, ca: '@authority', proxy: { host: '127.0.0.1', port: '@proxyport' } } },
+  ...[
+    ['http_proxy', { http_proxy: 'http://@proxy' }], ['HTTP_PROXY with credentials', { HTTP_PROXY: 'http://u:p%40@@proxy' }], ['all_proxy', { all_proxy: 'http://@proxy' }],
+    ['without a protocol', { http_proxy: '@proxy' }], ['only for https', { https_proxy: 'http://@proxy' }],
+    ['turned off', { http_proxy: 'http://@proxy' }, { proxy: false }],
+    ...['*', '127.0.0.1', 'localhost', '127.0.0.1:1', '127.0.0.1:@port', '10.0.0.0/8, 127.0.0.0/8', '127.0.0.0/33', '127.1', '0x7f.1', '::1', '[::1]', '::ffff:127.0.0.1', '.0.0.1', '*.0.1', 'example.com other.test', '127.0.0.1.', '::ffff:127.0.0.0/104']
+      .map((list) => [`no_proxy "${list}"`, { http_proxy: 'http://@proxy', no_proxy: list }]),
+  ].map(([name, env, more]) => ({ name: `proxy: ${name}`, ...(name.includes('credentials') && { known: 'axios sends a password from http_proxy without decoding it, so `p%40` stays `p%40`' }), proxy: true, env, config: { url, ...more } })),
+  { name: 'proxy: https_proxy', proxy: true, server: 'https', env: { https_proxy: 'http://u:p@@proxy' }, config: { url, ca: '@authority' } },
+
+  // Unix sockets
+  { name: 'socket: path only', server: 'unix', config: { url: '/v1/info?a=1', socketPath: '@socket' }, reply: json({ unix: true }) },
+  { name: 'socket: with an address', server: 'unix', config: { url: 'http://docker/v1', socketPath: '@socket' } },
+  { name: 'socket: missing', server: 'unix', config: { url: '/', socketPath: '/nowhere/x.sock' } },
+  { name: 'socket: allowed', server: 'unix', config: { url: '/', socketPath: '@socket', allowedSocketPaths: ['/other', '@socket'] } },
+  { name: 'socket: not allowed', server: 'unix', config: { url: '/', socketPath: '@socket', allowedSocketPaths: ['/other'] } },
+
+  // Addresses that hold their own data
+  { name: 'data address: text', config: { url: 'data:text/plain,hello%20there' } },
+  { name: 'data address: base64', config: { url: 'data:application/json;base64,eyJhIjoxfQ==' } },
+  { name: 'data address: bytes', config: { url: 'data:;base64,AAH/', responseType: 'arraybuffer' } },
+  { name: 'data address: post', call: 'post', config: { url: 'data:,x' } },
+  { name: 'data address: broken', config: { url: 'data:nothing' } },
+  { name: 'data address: over maxContentLength', config: { url: 'data:,abcdef', maxContentLength: 5 } },
+
+  // Stopping
+  { name: 'abort: before the request', abort: 0, config: { url } },
+  { name: 'abort: while waiting', abort: 100, config: { url }, reply: { delay: 1500 } },
+  { name: 'abort: in the body', abort: 150, config: { url }, reply: { headers: { 'Content-Length': '100' }, body: 'part', stall: true } },
+  { name: 'abort: too late', abort: 200, config: { url }, reply: { body: 'x' } },
+
   // Interceptors
   { name: 'interceptors: requests run last added first', interceptors: { request: ['a', 'b'] }, config: { url } },
   { name: 'interceptors: requests in order', interceptors: { request: ['a', 'b'] }, config: { url, transitional: { legacyInterceptorReqResOrdering: false } } },
@@ -218,5 +336,5 @@ export default [
   { name: 'network: connection refused', config: { url: 'http://127.0.0.1:9/' }, anyMessage: true },
   { name: 'network: unknown host', config: { url: 'http://nothing.invalid/' }, anyMessage: true },
   { name: 'network: closed without an answer', config: { url }, reply: { drop: true }, anyMessage: true },
-  { name: 'network: closed in the body', config: { url }, reply: { headers: { 'Content-Length': '100' }, body: 'part', cut: true }, known: "Blood's transport drops the headers of a response that was cut off" },
+  { name: 'network: closed in the body', config: { url }, reply: { headers: { 'Content-Length': '100' }, body: 'part', cut: true } },
 ];

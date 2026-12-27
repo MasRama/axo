@@ -1,0 +1,183 @@
+/// Which proxy a request goes through: the one of the config, or the one the environment names.
+namespace axo
+
+/// A server that passes requests on.
+pub struct ProxyServer {
+    pub host: str,
+    pub port: Option<u16> = .None,
+    /// How to talk to the proxy itself: `http` or `https`.
+    pub protocol: str = "http",
+    pub auth: Option<Auth> = .None,
+}
+
+pub enum Proxy {
+    /// Connect directly, whatever the environment says.
+    Off,
+    Server { server: ProxyServer },
+}
+
+/// `axo.proxy("10.0.0.1", 3128)` for the `proxy` of a config.
+pub fn proxy(host: str, port: u16, auth: Option<Auth> = .None) -> Proxy {
+    .Server(ProxyServer { host: host.clone(), port: .Some(port), auth: auth.clone() })
+}
+
+/// The proxy for a request to `to`. Without one in the config it is read from `http_proxy`,
+/// `https_proxy` and `all_proxy`, unless `no_proxy` names the host.
+priv fn proxy_for(to: Target, config: Config) -> Option<ProxyServer> needs { Variables } fails { Error } {
+    match config.proxy {
+        .Some(.Off) => .None,
+        .Some(.Server(server)) => {
+            if server.auth is .Some(a) && a.username.is_empty() && a.password.is_empty() {
+                fail Error { code: .BadOption, message: "Invalid proxy authorization" }
+            }
+            .Some(server.clone())
+        },
+        .None => {
+            let named = env("${to.scheme}_proxy")
+            if named.is_empty() { named = env("all_proxy") }
+            if named.is_empty() || bypasses(env("no_proxy"), to.host, to.port) { return .None }
+            if !named.contains("://") { named = "${to.scheme}://$named" }
+            let at = target(named)?
+            .Some(ProxyServer { host: at.host.clone(), port: .Some(at.port), protocol: at.scheme.clone(), auth: at.auth.clone() })
+        },
+    }
+}
+
+/// The lower case name wins over the upper case one.
+priv fn env(name: str) -> str needs { Variables } {
+    let low = Variables.variable(name) ?? ""
+    if low.is_empty() { Variables.variable(std.text.upper(name)) ?? "" } else { low }
+}
+
+/// Whether `no_proxy`, a list of hosts, domains and address ranges, covers `host`.
+priv fn bypasses(no_proxy: str, host: str, port: u16) -> bool {
+    let name = plain_host(std.text.lower(host))
+    let address = address_bytes(name)
+    for word in std.text.lower(no_proxy).replace(",", " ").replace("\t", " ").replace("\n", " ").split(" ") {
+        if word.is_empty() { continue }
+        if word == "*" { return true }
+        if word.contains("/") {
+            if in_range(word, address) { return true }
+            continue
+        }
+        let (entry, only) = split_port(word)
+        entry = plain_host(entry)
+        if entry.is_empty() || only != 0 && only != port { continue }
+        if entry.starts_with("*") { entry = entry[1..entry.len()].clone() }
+        if entry.starts_with(".") {
+            if name.ends_with(entry) { return true }
+            continue
+        }
+        if name == entry || is_loopback(name) && is_loopback(entry) { return true }
+    }
+    false
+}
+
+/// `host:8080` or `[::1]:8080` as host and port; the port is 0 when there is none.
+priv fn split_port(entry: str) -> (str, u16) {
+    let end = entry.len()
+    if entry.starts_with("[") {
+        let close = entry.find("]") ?? return (entry.clone(), 0)
+        let host = entry[1..close].clone()
+        return (host, if close + 1 < end && entry.byte(close + 1) == ':' { port_of(entry[close + 2..end]) ?? 0 } else { 0 })
+    }
+    let colon = entry.find(":") ?? return (entry.clone(), 0)
+    if entry[colon + 1..end].contains(":") { return (entry.clone(), 0) }
+    match port_of(entry[colon + 1..end]) { .Some(p) => (entry[0..colon].clone(), p), .None => (entry.clone(), 0) }
+}
+
+priv fn port_of(text: str) -> Option<u16> {
+    match whole_number(text) { .Some(n) if n <= 65_535 && !text.is_empty() => .Some(n.to_u16()), _ => .None }
+}
+
+/// A host in the one form both sides are compared in: no brackets, no dot at the end, IPv4 as four
+/// decimal numbers, also when it was written in hex, octal, short, or inside an IPv6 address.
+priv fn plain_host(host: str) -> str {
+    let bare = host.clone()
+    if bare.starts_with("[") && bare.ends_with("]") { bare = bare[1..bare.len() - 1].clone() }
+    while bare.ends_with(".") { bare = bare[0..bare.len() - 1].clone() }
+    if bare.is_empty() { return bare }
+    if !bare.contains(":") {
+        if bare.contains(".") && ipv4_parts(bare) is .Some(p) { return "${p[0]}.${p[1]}.${p[2]}.${p[3]}" }
+        let start: u64 = 0
+        while start < bare.len() && (bare.byte(start) == '*' || bare.byte(start) == '.') { start += 1 }
+        let ascii: Option<str> = try std.url.domain_to_ascii(bare[start..bare.len()].clone())
+        return match ascii { .Some(name) => "${bare[0..start]}$name", .None => bare }
+    }
+    let ip = match try std.sys.Ipv6Addr.parse(bare) { .Ok(v6) => v6, .Err(_) => return bare }
+    let b = ip.octets()
+    let mapped = b[10] == 0xff && b[11] == 0xff
+    for i in 0..10 { if b[i] != 0 { mapped = false } }
+    if mapped { "${b[12]}.${b[13]}.${b[14]}.${b[15]}" } else { ip.text() }
+}
+
+/// Two to four numbers with dots between them; the last one fills what is left of the address.
+priv fn ipv4_parts(text: str) -> Option<Vec<u64>> {
+    let parts = text.split(".")
+    if parts.len() < 2 || parts.len() > 4 { return .None }
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let n = ipv4_number(parts[i]) ?? return .None
+        if i + 1 < parts.len() {
+            if n > 255 { return .None }
+            out.push(n)
+            continue
+        }
+        let room = 5 - parts.len()
+        if n >= 1u64 << (8 * room) { return .None }
+        for k in 0..room { out.push((n >> (8 * (room - 1 - k))) & 255) }
+    }
+    .Some(out)
+}
+
+priv fn ipv4_number(text: str) -> Option<u64> {
+    let base: u64 = 10
+    let digits = text.clone()
+    if text.starts_with("0x") { base = 16; digits = text[2..text.len()].clone() }
+    else if text.len() > 1 && text.starts_with("0") { base = 8 }
+    if digits.is_empty() || digits.len() > 11 { return .None }
+    let out: u64 = 0
+    let bytes: [u8] = digits
+    for b in bytes {
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 99 }
+        if d >= base { return .None }
+        out = out * base + d
+    }
+    .Some(out)
+}
+
+/// The 4 or 16 bytes of an address; none for a name.
+priv fn address_bytes(host: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { let b = ip.octets(); for i in 0..4 { out.push(b[i]) } }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(ip) { let b = ip.octets(); for i in 0..16 { out.push(b[i]) } }
+    out
+}
+
+/// Whether `address` is in a range such as `10.0.0.0/8`.
+priv fn in_range(range: str, address: Vec<u8>) -> bool {
+    let slash = range.find("/") ?? return false
+    let base = range[0..slash].clone()
+    let length = range[slash + 1..range.len()].clone()
+    if length.is_empty() || length.len() > 1 && length.starts_with("0") || base.ends_with(".") { return false }
+    let bits = whole_number(length) ?? return false
+    let plain = plain_host(base)
+    if base.contains(":") && !plain.contains(":") {
+        if bits < 96 { return false }
+        bits -= 96
+    }
+    let network = address_bytes(plain)
+    if network.is_empty() || network.len() != address.len() || bits > network.len() * 8 { return false }
+    for i in 0..network.len() {
+        let left = if bits > i * 8 { std.num.min(bits - i * 8, 8) } else { 0 }
+        let mask = (0xff00u64 >> left) & 0xff
+        if (network[i] ^ address[i]).to_u64() & mask != 0 { return false }
+    }
+    true
+}
+
+priv fn is_loopback(host: str) -> bool {
+    if host == "localhost" || host == "0.0.0.0" || host == "::" || host == "::1" { return true }
+    let address = address_bytes(host)
+    address.len() == 4 && address[0] == 127
+}

@@ -1,7 +1,17 @@
 namespace axo
 
-/// The body of a request as bytes, with the headers it needs set on `headers`.
-priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Option<Vec<u8>> fails { Error } {
+/// The body of a request ready to be sent, with the headers it needs set on `headers`.
+priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Data fails { Error } {
+    if data is .File(_) { headers.set_default("Content-Type", "application/octet-stream") }
+    if data is .File(_) || data is .Stream(_) || data is .Source(_) { return data.clone() }
+    match write_bytes(data, mut headers, config)? { .Some(bytes) => .Bytes(bytes.clone()), .None => .Empty }
+}
+
+priv fn wrong_data() -> Error {
+    Error { code: .BadRequest, message: "Data after transformation must be a string, an ArrayBuffer, a Buffer, or a Stream" }
+}
+
+priv fn write_bytes(data: Data, mut headers: Headers, config: Config) -> Option<Vec<u8>> fails { Error } {
     let kind = headers.get("Content-Type") ?? ""
     let is_json = kind.contains("application/json")
     match data {
@@ -44,12 +54,10 @@ priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Option<V
                 .Null => .None,
                 .Bool(on) if !on => .None,
                 .Number(n) if n.text == "0" => .None,
-                _ => fail Error {
-                    code: .BadRequest,
-                    message: "Data after transformation must be a string, an ArrayBuffer, a Buffer, or a Stream",
-                },
+                _ => fail wrong_data(),
             }
         },
+        .File(_) | .Stream(_) | .Source(_) => .None,
     }
 }
 
@@ -118,9 +126,37 @@ priv fn Node.value(n: Node) -> std.json.Value {
 /// byte order mark.
 priv fn raw_body(move bytes: Vec<u8>, config: Config) -> Data {
     if config.response_type is .Some(.Bytes) { return .Bytes(bytes) }
+    let encoding = config.response_encoding ?? .Utf8
+    if encoding != .Utf8 { return .Text(decode(bytes, encoding)) }
     let text = std.text.from_utf8_lossy(bytes)
     if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
     .Text(text)
+}
+
+/// `bytes` as Node's `Buffer.toString` writes them.
+priv fn decode(bytes: Vec<u8>, encoding: Encoding) -> str {
+    match encoding {
+        .Utf8 => std.text.from_utf8_lossy(bytes),
+        .Latin1 => latin1(bytes),
+        .Ascii => latin1(bytes.map { b => b & 127 }),
+        .Utf16le => {
+            let out = ""
+            let i: u64 = 0
+            while i + 1 < bytes.len() {
+                let unit = bytes[i].to_u32() | bytes[i + 1].to_u32() << 8
+                i += 2
+                if unit >= 0xd800 && unit < 0xdc00 && i + 1 < bytes.len() {
+                    let low = bytes[i].to_u32() | bytes[i + 1].to_u32() << 8
+                    if low >= 0xdc00 && low < 0xe000 { i += 2; unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00) }
+                }
+                out.push_scalar(if unit >= 0xd800 && unit < 0xe000 { 0xfffd } else { unit })
+            }
+            out
+        },
+        .Base64 => base64(bytes),
+        .Base64url => base64(bytes).replace("+", "-").replace("/", "_").replace("=", ""),
+        .Hex => std.text.to_hex(bytes),
+    }
 }
 
 /// `raw` as axios hands it over: JSON when it reads as JSON, otherwise text.

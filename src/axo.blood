@@ -4,16 +4,6 @@
 /// defaults and interceptors of its own.
 namespace axo
 
-/// What a program needs for live requests, next to the connections themselves:
-/// `provide { axo.Host, http.Client.Reactor(axo.live()) } { .. }` in `main`.
-pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup }
-
-/// Connection settings that allow `http://` and private addresses, as axios does. To refuse both,
-/// provide `http.Client.Host` on its own instead.
-pub fn live() -> http.ClientReactorConfig {
-    http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-}
-
 /// One step before a request or after a response. `rejected` receives the failure of an earlier step
 /// and may turn it into a value again.
 pub struct Interceptor<T> {
@@ -85,7 +75,7 @@ pub fn Instance.get_uri(api: Instance, config: Config = Config {}) -> str fails 
 }
 
 /// Sends the request `config` describes.
-pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     let merged = Config.merge(api.defaults, config)
     if merged.method.is_none() { merged.method = .Some(api.defaults.method ?? .Get) }
     let newest_first = (merged.transitional ?? Transitional {}).legacy_interceptor_req_res_ordering
@@ -123,28 +113,28 @@ priv fn Config.aimed(config: Config, method: http.Method, url: str) -> Config {
     Config { method: .Some(method), url: .Some(url.clone()), ..config.clone() }
 }
 
-pub fn Instance.get(api: Instance, url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.get(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Get, url))?
 }
-pub fn Instance.delete(api: Instance, url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.delete(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Delete, url))?
 }
-pub fn Instance.head(api: Instance, url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.head(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Head, url))?
 }
-pub fn Instance.options(api: Instance, url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.options(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Options, url))?
 }
-pub fn Instance.post(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.post(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(Config { data: data.clone(), ..config.aimed(.Post, url) })?
 }
-pub fn Instance.put(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.put(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(Config { data: data.clone(), ..config.aimed(.Put, url) })?
 }
-pub fn Instance.patch(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.patch(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(Config { data: data.clone(), ..config.aimed(.Patch, url) })?
 }
-pub fn Instance.query(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.query(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(Config { data: data.clone(), ..config.aimed(.Query, url) })?
 }
 
@@ -155,23 +145,26 @@ priv fn Config.multipart(config: Config, data: Data) -> Config {
 }
 
 /// `post` with `data` as `multipart/form-data`.
-pub fn Instance.post_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.post_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Post, url).multipart(data))?
 }
 /// `put` with `data` as `multipart/form-data`.
-pub fn Instance.put_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.put_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Put, url).multipart(data))?
 }
 /// `patch` with `data` as `multipart/form-data`.
-pub fn Instance.patch_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Instance.patch_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     api.request(config.aimed(.Patch, url).multipart(data))?
 }
 
-pub fn request(config: Config) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().request(config)? }
-pub fn get(url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().get(url, config)? }
-pub fn delete(url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().delete(url, config)? }
-pub fn head(url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().head(url, config)? }
-pub fn options(url: str, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().options(url, config)? }
-pub fn post(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().post(url, data, config)? }
-pub fn put(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().put(url, data, config)? }
-pub fn patch(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { http.Client, std.sys.Clock } fails { Error } { create().patch(url, data, config)? }
+/// The address a request would go to.
+pub fn get_uri(config: Config) -> str fails { Error } { uri(config)? }
+
+pub fn request(config: Config) -> Response needs { Adapter } fails { Error } { create().request(config)? }
+pub fn get(url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().get(url, config)? }
+pub fn delete(url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().delete(url, config)? }
+pub fn head(url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().head(url, config)? }
+pub fn options(url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().options(url, config)? }
+pub fn post(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().post(url, data, config)? }
+pub fn put(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().put(url, data, config)? }
+pub fn patch(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().patch(url, data, config)? }

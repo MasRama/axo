@@ -1,23 +1,18 @@
 /// What a caller sees without a network. How axo compares with axios is tested in `conformance`.
 namespace axo
 
-priv fn answer(status: u16, body: str) -> http.ClientStubConfig {
-    http.ClientStubConfig {
-        routes: [http.StubRoute { matcher: .Any, reply: .Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }],
+/// Answers every request with the same thing.
+layer Answer(status: u16, body: str): Adapter {
+    fn send(config: Config) -> Response fails { Error } {
+        Response { data: .Bytes(std.bytes.of_str(body)), status, status_text: "", headers: Headers.new(), config: config.clone(), url: get_uri(config)? }
     }
-}
-priv fn refusal(kind: http.RequestError) -> http.ClientStubConfig {
-    http.ClientStubConfig { routes: [http.StubRoute { matcher: .Any, reply: .Err { kind: kind.clone() } }] }
-}
-priv fn failure() -> Error needs { http.Client, std.sys.Clock } fails { std.NotFound } {
-    match try get("https://api.test/", timeout: .Some(10)) { .Ok(_) => fail std.NotFound {}, .Err(e) => e.clone() }
 }
 
 @derive(std.Json)
 priv struct User { id: u64, name: str }
 
 test "a response is read into a type" {
-    provide { std.sys.Clock.Live, http.Client.Stub(answer(200, "{\"id\":7,\"name\":\"Ada\"}")) } {
+    provide { Answer(200, "{\"id\":7,\"name\":\"Ada\"}") } {
         let r = get("https://api.test/users/7")?
         assert r.status == 200
         let user = r.json<User>()?
@@ -27,26 +22,12 @@ test "a response is read into a type" {
 }
 
 test "a refused status is an error that keeps the response" {
-    provide { std.sys.Clock.Live, http.Client.Stub(answer(422, "{\"field\":\"name\"}")) } {
-        let e = failure()?
+    provide { Answer(422, "{\"field\":\"name\"}") } {
+        let e = match try get("https://api.test/") { .Ok(_) => fail std.NotFound {}, .Err(e) => e.clone() }
         assert e.code == .BadRequest && e.status() == .Some(422)
         assert "$e" == "ERR_BAD_REQUEST: Request failed with status code 422"
         let ok = get("https://api.test/", validate_status: .Some(any_status))?
         assert ok.text() == "{\"field\":\"name\"}"
-    }
-}
-
-test "transport failures get axios's codes" {
-    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Cancelled)) } {
-        let e = failure()?
-        assert e.is_cancel() && e.message == "canceled" && e.code.text() == "ERR_CANCELED"
-    }
-    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Timeout { phase: .Connect })) } {
-        let e = failure()?
-        assert e.code == .ConnAborted && e.message == "timeout of 10ms exceeded"
-    }
-    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Tls { kind: .UnknownCa, detail: "x" })) } {
-        assert failure()?.code == .Tls
     }
 }
 
@@ -81,6 +62,6 @@ test "a boundary never appears in a field" {
 
 test "an address without a network" {
     assert create(base_url: .Some("https://api.test/v1")).get_uri(url: .Some("/users"), params: .Some(params([("q", "a b")])))? == "https://api.test/v1/users?q=a+b"
-    assert target("http://u%40x:p@Host.test/a/../b?q='#f")?.url == "http://host.test/b?q=%27"
-    assert target("https://a.test/", "q='")?.url == "https://a.test/?q='"
+    assert Target.href(target("http://u%40x:p@Host.test/a/../b?q='#f")?) == "http://host.test/b?q=%27"
+    assert Target.href(target("https://a.test/", "q='")?) == "https://a.test/?q='"
 }

@@ -1,0 +1,114 @@
+/// Progress of uploads and downloads, and the speed they are held to.
+namespace axo
+
+/// How far a body has come. The numbers are those of axios's progress events.
+pub struct Progress {
+    /// The address the body goes to or comes from.
+    pub url: str,
+    /// `true` for the body of the request, `false` for that of the response.
+    pub upload: bool,
+    /// Bytes on the wire so far, before a response is decompressed.
+    pub loaded: u64,
+    /// The size of the whole body, if it is known.
+    pub total: Option<u64> = .None,
+    /// `loaded / total`, from 0 to 1.
+    pub progress: Option<f64> = .None,
+    /// Bytes since the last event.
+    pub bytes: u64 = 0,
+    /// Bytes per second, once there is enough to measure.
+    pub rate: Option<f64> = .None,
+    /// Seconds left at this rate.
+    pub estimated: Option<f64> = .None,
+}
+
+/// Hears about the progress of every request, at most three times a second for each body and once
+/// when it is complete. Provide a layer of your own next to `axo.Live` to show it.
+pub shareable service Events default Quiet {
+    fn progress(event: Progress) { let _ = event }
+}
+/// Ignores all events.
+pub layer Quiet: Events {}
+
+/// The most bytes per second to send and to receive. `0` is no limit.
+@derive(Copy)
+pub struct MaxRate { pub upload: u64 = 0, pub download: u64 = 0 }
+
+priv const EVENT_GAP: u64 = 333_333_333;
+priv const SAMPLES: u64 = 50;
+
+priv struct Meter {
+    url: str,
+    upload: bool,
+    total: Option<u64>,
+    loaded: u64 = 0,
+    told: u64 = 0,
+    told_at: Option<u64> = .None,
+    /// When each of the last events was, and how much came with it.
+    samples: Vec<(u64, u64)> = [],
+    first: Option<u64> = .None,
+}
+
+/// Counts `n` more bytes, and gives back an event when one is due.
+fn Meter.add(mut m: Meter, n: u64, now: u64) -> Option<Progress> {
+    m.loaded += n
+    if m.told_at is .Some(last) && now - last < EVENT_GAP { return .None }
+    .Some(m.event(now))
+}
+
+/// The last event, if there is anything left to tell.
+fn Meter.finish(mut m: Meter, now: u64) -> Option<Progress> {
+    if m.loaded == m.told { .None } else { .Some(m.event(now)) }
+}
+
+fn Meter.event(mut m: Meter, now: u64) -> Progress {
+    let loaded = match m.total { .Some(total) => std.num.min(total, m.loaded), .None => m.loaded }
+    let bytes = loaded - std.num.min(loaded, m.told)
+    let rate = m.speed(bytes, now)
+    m.told = m.loaded
+    m.told_at = .Some(now)
+    Progress {
+        url: m.url.clone(),
+        upload: m.upload,
+        loaded,
+        total: m.total,
+        progress: match m.total { .Some(total) if total > 0 => .Some(loaded.to_f64() / total.to_f64()), _ => .None },
+        bytes,
+        rate,
+        estimated: match (rate, m.total) {
+            (.Some(r), .Some(total)) if r > 0.0 => .Some((total - loaded).to_f64() / r),
+            _ => .None,
+        },
+    }
+}
+
+fn Meter.speed(mut m: Meter, bytes: u64, now: u64) -> Option<f64> {
+    let first = m.first ?? now
+    m.first = .Some(first)
+    let since = if m.samples.is_empty() { now } else { m.samples[0].0 }
+    let sum: u64 = 0
+    for s in m.samples { sum += s.1 }
+    m.samples.push((now, bytes))
+    if m.samples.len() >= SAMPLES { let _ = m.samples.try_remove(0) }
+    if now - first < 250_000_000 || now <= since { return .None }
+    .Some((sum.to_f64() * 1_000_000_000.0 / (now - since).to_f64()).round())
+}
+
+/// Lets a body through in windows of half a second.
+@derive(Copy)
+priv struct Pace { rate: u64, since: u64 = 0, used: u64 = 0 }
+
+@derive(Copy)
+priv enum Turn { Go { bytes: u64 }, Wait { ns: u64 } }
+
+priv const WINDOW: u64 = 500_000_000;
+
+/// How much of `want` may pass now, or how long to wait before asking again.
+fn Pace.turn(mut p: Pace, want: u64, now: u64) -> Turn {
+    if p.rate == 0 { return .Go(want) }
+    let share = std.num.max(p.rate / 2, 1)
+    if p.since == 0 || now - p.since >= WINDOW { p.since = now; p.used = 0 }
+    if p.used >= share { return .Wait(WINDOW - (now - p.since)) }
+    let bytes = std.num.min(want, share - p.used)
+    p.used += bytes
+    .Go(bytes)
+}

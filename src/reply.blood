@@ -1,0 +1,262 @@
+/// Reading a response: its head, the framing of its body, and decompression.
+namespace axo
+
+priv struct Head { status: u16, reason: str, headers: Headers, framing: http.BodyFraming, keep: bool }
+
+/// Node's limit for a response head.
+priv const MAX_HEAD: u64 = 16_384;
+
+priv fn bad_reply(code: Code, detail: str) -> Fault { .BadReply { code, message: "Parse Error: $detail" } }
+
+/// Reads the next response head from `s`, past any `100 Continue` and the like.
+priv fn read_head(mut s: Sock, method: http.Method, lenient: bool, limit: Limit) -> Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    loop {
+        let end = loop (from: u64 = 0) {
+            check_start(s.rx.view_of())?
+            match head_end(s.rx.view_of(), from, lenient) {
+                .Some(n) => break n,
+                .None => {},
+            }
+            if s.rx.len() > MAX_HEAD { fail bad_reply(.HeaderOverflow, "Header overflow") }
+            let seen = s.rx.len()
+            if !Sock.fill(mut s, limit)? { fail .Hangup }
+            continue(if seen > 3 { seen - 3 } else { 0 })
+        }
+        if end > MAX_HEAD { fail bad_reply(.HeaderOverflow, "Header overflow") }
+        let head = parse_head(s.rx.view_range(0, end), method, lenient)?
+        s.rx.consume(end)
+        if head.status >= 200 || head.status == 101 { return head }
+    }
+}
+
+/// Fails as soon as what came back cannot be HTTP.
+priv fn check_start(rx: [u8]) fails { Fault } {
+    let want: [u8] = "HTTP/1."
+    for i in 0..std.num.min(rx.len, want.len) {
+        if rx[i] != want[i] { fail bad_reply(.BadConstant, "Expected HTTP/, RTSP/ or ICE/") }
+    }
+}
+
+/// Where the head ends, its blank line included.
+priv fn head_end(rx: [u8], from: u64, lenient: bool) -> Option<u64> {
+    let i = from
+    while i < rx.len {
+        if rx[i] == '\n' {
+            if i + 2 < rx.len && rx[i + 1] == '\r' && rx[i + 2] == '\n' { return .Some(i + 3) }
+            if lenient && i + 1 < rx.len && rx[i + 1] == '\n' { return .Some(i + 2) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Text as it is on the wire: one character for each byte.
+priv fn latin1(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len)
+    for b in bytes { if b < 128 { out.push_byte(b) } else { out.push_scalar(b.to_u32()) } }
+    out
+}
+
+priv fn is_token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || std.bytes.find_byte_opt("!#$$%&'*+-.^_`|~", b).is_some()
+}
+
+/// Headers of which Node keeps only the first.
+priv const SINGLE: str = " age authorization content-length content-type etag expires from host if-modified-since if-unmodified-since last-modified location max-forwards proxy-authorization referer retry-after server user-agent ";
+
+priv fn parse_head(rx: [u8], method: http.Method, lenient: bool) -> Head fails { Fault } {
+    let headers = Headers.new()
+    let status: u16 = 0
+    let reason = ""
+    let old = false
+    let first = true
+    let at: u64 = 0
+    while at < rx.len {
+        let end = at
+        while rx[end] != '\n' { end += 1 }
+        let stop = if end > at && rx[end - 1] == '\r' { end - 1 } else { end }
+        if stop == end && !lenient { fail bad_reply(.BadLine, "Missing expected CR after response line") }
+        let line = rx[at..stop]
+        at = end + 1
+        if first {
+            first = false
+            // `HTTP/1.1 200 OK`
+            if line.len < 12 || line[8] != ' ' || line.len > 12 && line[12] != ' ' { fail bad_reply(.BadStatus, "Invalid status code") }
+            for i in 9..12 {
+                let digit = line[i]
+                if digit < '0' || digit > '9' { fail bad_reply(.BadStatus, "Invalid status code") }
+                status = status * 10 + (digit - '0').to_u16()
+            }
+            old = line[7] == '0'
+            if line.len > 13 { reason = latin1(line[13..line.len]) }
+            continue
+        }
+        if line.len == 0 { break }
+        if line[0] == ' ' || line[0] == '\t' {
+            if !lenient || headers.items.is_empty() { fail bad_reply(.BadHeader, "Unexpected whitespace after header value") }
+            let i = headers.items.len() - 1
+            let j = headers.items[i].values.len() - 1
+            headers.items[i].values[j].push(" ${latin1(line).trim_matches(" \t")}")
+            continue
+        }
+        let colon: u64 = 0
+        while colon < line.len && is_token(line[colon]) { colon += 1 }
+        if colon == 0 || colon == line.len || line[colon] != ':' { fail bad_reply(.BadHeader, "Invalid header token") }
+        for b in line[colon + 1..line.len] {
+            if (b < 32 && b != '\t' || b == 127) && !(lenient && b != 0) { fail bad_reply(.BadHeader, "Invalid header value char") }
+        }
+        let name = std.text.lower(latin1(line[0..colon]))
+        let value = latin1(line[colon + 1..line.len]).trim_matches(" \t").clone()
+        if name == "content-length" && headers.get("content-length") is .Some(other) {
+            if other == value { continue }
+            if !lenient { fail bad_reply(.BadLength, "Content-Length can't be present with another Content-Length") }
+        }
+        if SINGLE.contains(" $name ") && headers.has(name) { continue }
+        add_header(mut headers, name, value)
+    }
+
+    let connection = std.text.lower(headers.get("connection") ?? "")
+    let keep = if old { connection.contains("keep-alive") } else { !connection.contains("close") }
+    let framing: http.BodyFraming = .UntilClose
+    let coding = std.text.lower(headers.get("transfer-encoding") ?? "")
+    if method is .Head || status < 200 || status == 204 || status == 304 { framing = .Empty }
+    else if !coding.is_empty() {
+        if headers.has("content-length") && !lenient {
+            fail bad_reply(.BadEncoding, "Content-Length can't be present with Transfer-Encoding")
+        }
+        if coding.ends_with("chunked") { framing = .Chunked }
+    } else if headers.get("content-length") is .Some(length) {
+        let len = match whole_number(length) { .Some(n) => n, .None => fail bad_reply(.BadLength, "Invalid character in Content-Length") }
+        framing = if len == 0 { .Empty } else { .Sized { len } }
+    }
+    if framing is .UntilClose { keep = false }
+    Head { status, reason, headers, framing, keep }
+}
+
+priv fn whole_number(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    try std.text.parse_u64(text)
+}
+
+/// What is left of a body on the wire.
+priv struct Body { framing: http.BodyFraming, left: u64 = 0, chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(), done: bool = false }
+
+fn Body.new(framing: http.BodyFraming) -> Body {
+    Body { framing, left: match framing { .Sized(len) => len, _ => 0 }, done: framing is .Empty }
+}
+
+/// The next piece of the body, without its framing.
+fn Body.next(mut b: Body, mut s: Sock, limit: Limit) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    while !b.done {
+        if s.rx.len() > 0 {
+            if b.framing is .Chunked {
+                let out = std.bytes.Bytes.new()
+                let fed: Option<u64> = try b.chunks.feed_bounded(s.rx.view_of(), mut out, NO_LIMIT)
+                let used = fed ?? fail bad_reply(.BadChunk, "Invalid character in chunk size")
+                s.rx.consume(used)
+                b.done = b.chunks.is_done()
+                if out.len() > 0 { return .Some(std.bytes.Bytes.into_vec(move out)) }
+                if b.done || used > 0 { continue }
+            } else if b.framing is .Sized(_) {
+                let piece = Sock.take(mut s, std.num.min(b.left, READ_CHUNK))
+                b.left -= piece.len()
+                b.done = b.left == 0
+                return .Some(piece)
+            } else { return .Some(Sock.take(mut s, READ_CHUNK)) }
+        }
+        if !Sock.fill(mut s, limit)? {
+            if b.framing is .UntilClose { b.done = true } else { fail .Cut }
+        }
+    }
+    .None
+}
+
+/// Undoes the `Content-Encoding` of a body as it arrives.
+priv enum Unpack {
+    Plain,
+    /// gzip or zlib; the first byte tells which.
+    Unknown { raw: bool },
+    Gzip { decoder: std.compress.gzip.Decoder },
+    Zstd { decoder: std.compress.zstd.Decoder },
+    /// Formats that can only be read whole.
+    Whole { kind: Packed, data: std.bytes.Bytes },
+}
+@derive(Copy, Eq)
+priv enum Packed { Zlib, Deflate, Brotli }
+
+/// The step for `encoding`; `None` if axo does not know it.
+fn Unpack.of(encoding: str) -> Option<Unpack> {
+    match std.text.lower(encoding) {
+        "gzip" | "x-gzip" | "compress" | "x-compress" => .Some(Unpack.Unknown { raw: false }),
+        "deflate" => .Some(Unpack.Unknown { raw: true }),
+        "br" => .Some(Unpack.Whole { kind: .Brotli, data: std.bytes.Bytes.new() }),
+        "zstd" => .Some(Unpack.Zstd { decoder: std.compress.zstd.Decoder.new() }),
+        _ => .None,
+    }
+}
+
+/// Reads `data` and adds what it comes to to `out`, which may grow to `max` bytes.
+fn Unpack.push(mut u: Unpack, data: Vec<u8>, mut out: Vec<u8>, max: u64) fails { Fault } {
+    if data.is_empty() { return }
+    if u is .Unknown(raw) {
+        u = if data[0] == 0x1f { .Gzip { decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: NO_LIMIT }) } }
+            // Some servers leave out the zlib header that `deflate` asks for.
+            else { .Whole { kind: if raw && data[0] != 0x78 { .Deflate } else { .Zlib }, data: std.bytes.Bytes.new() } }
+    }
+    let now: Unpack = std.mem.replace(mut u, .Plain)
+    match move now {
+        .Plain => out.append_cloned(data),
+        .Unknown { raw } => u = .Unknown { raw },
+        .Gzip { decoder } => {
+            let at: u64 = 0
+            loop {
+                let step = match try decoder.push_bounded(data[at..data.len()], READ_CHUNK, mut out) {
+                    .Ok(n) => n,
+                    .Err(e) => fail .Broken("$e"),
+                }
+                at += step.0
+                if out.len() > max { fail .TooLong }
+                if step.0 == 0 && step.1 == 0 { break }
+            }
+            u = .Gzip { decoder }
+        },
+        .Zstd { decoder } => {
+            let at: u64 = 0
+            loop {
+                let step = match try decoder.push_bounded(data[at..data.len()], READ_CHUNK, mut out) {
+                    .Ok(n) => n,
+                    .Err(e) => fail .Broken("$e"),
+                }
+                at += step.0
+                if out.len() > max { fail .TooLong }
+                if step.0 == 0 && step.1 == 0 { break }
+            }
+            u = .Zstd { decoder }
+        },
+        .Whole { kind, data: held } => { held.push_bytes(data); u = .Whole { kind, data: held } },
+    }
+}
+
+/// The rest, once the whole body has arrived. gzip that ends early gives what there is, as in axios.
+fn Unpack.finish(u: Unpack, mut out: Vec<u8>, max: u64) fails { Fault } {
+    let .Whole { kind, data } = u else { return }
+    if data.is_empty() { return }
+    if kind == .Brotli {
+        match try brotli.decompress(data.view_of(), max) {
+            .Ok(plain) => out.append_cloned(plain),
+            .Err(e) => fail if "$e".contains("Large") { Fault.TooLong } else { Fault.Broken("$e") },
+        }
+        return
+    }
+    let options = std.compress.deflate.Options { max_out: max }
+    let got = if kind == .Deflate { try std.compress.deflate.inflate(data.view_of(), options) }
+        else { try std.compress.deflate.inflate_zlib(data.view_of(), options) }
+    match got {
+        .Ok(plain) => out.append_cloned(plain),
+        .Err(std.compress.deflate.Error.OutputTooLarge) => fail .TooLong,
+        .Err(e) => fail .Broken("$e"),
+    }
+}

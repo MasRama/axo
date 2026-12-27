@@ -1,0 +1,58 @@
+namespace axo
+
+/// The environment variables that name proxies. std's own service for them stays on one thread, and
+/// requests may come from any.
+pub shareable service Variables {
+    fn variable(name: str) -> Option<str>;
+}
+/// Knows no variables, so no proxy is used unless the config names one.
+pub layer NoVariables: Variables { fn variable(name: str) -> Option<str> { let _ = name; .None } }
+
+pub layer SystemVariables: Variables needs { std.sys.Fs, std.sys.Process } {
+    let known: std.sync.Mutex<Option<Vec<(str, str)>>> = std.sync.Mutex.new(Option.None)
+    defer forget_variables(move known)
+    fn variable(name: str) -> Option<str> {
+        let all: Option<Vec<(str, str)>> = known.with { mut k => k.clone() }
+        if all.is_none() {
+            all = .Some(environment())
+            known.with { mut k => k = all.clone() }
+        }
+        for pair in all ?? [] { if pair.0 == name { return .Some(pair.1.clone()) } }
+        .None
+    }
+}
+priv fn forget_variables(move known: std.sync.Mutex<Option<Vec<(str, str)>>>) { let _ = std.sync.Mutex.into_inner(move known) }
+
+/// The variables this program was started with. Where the system has no file of them, `env` tells.
+priv fn environment() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let text = ""
+    let end = "\0"
+    match try std.sys.Fs.read("/proc/self/environ") {
+        .Ok(bytes) => text = std.text.from_utf8_lossy(bytes),
+        .Err(_) => {
+            end = "\n"
+            if (try std.sys.Process.run_status(std.sys.command("env"))) is .Ok(out) { text = out.stdout.clone() }
+        },
+    }
+    let out: Vec<(str, str)> = []
+    for line in text.split(end) {
+        let at = line.find("=") ?? continue
+        out.push((line[0..at].clone(), line[at + 1..line.len()].clone()))
+    }
+    out
+}
+
+/// Connects to Unix sockets, for `socket_path`.
+pub shareable service UnixSockets default NoUnixSockets {
+    fn connect(path: str) -> std.os.Fd from {} fails { std.sys.IoError };
+}
+/// Refuses them. `axo.Live` holds this one, so that programs which need no C library ask for none.
+pub layer NoUnixSockets: UnixSockets {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+}
+/// Reaches them through the C library. See `axo.LiveUnix`.
+pub layer CUnixSockets: UnixSockets needs { std.os.Libc } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_connect(path)? } catch { e => fail std.sys.io_of(e.code, path) }
+    }
+}
