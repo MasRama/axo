@@ -1,0 +1,73 @@
+namespace axo
+
+/// What went wrong, named as in axios.
+@derive(Copy, Eq)
+pub enum Code {
+    /// The server answered with a 4xx status, or the request could not be made from its config.
+    BadRequest,
+    /// The server answered with any other refused status, or the response could not be read.
+    BadResponse,
+    /// `timeout` ran out.
+    ConnAborted,
+    /// `timeout` ran out and `clarify_timeout_error` is on.
+    TimedOut,
+    /// The task that made the request was cancelled.
+    Canceled,
+    InvalidUrl,
+    TooManyRedirects,
+    /// A redirect led to an address that cannot be requested.
+    RedirectionFailure,
+    FormDataDepthExceeded,
+    ConnRefused,
+    ConnReset,
+    /// No address was found for the host.
+    NotFound,
+    /// The body is not what its `Content-Encoding` says.
+    Decompress,
+    /// The server's certificate was refused, or TLS failed in another way.
+    Tls,
+    /// Any other failure of the connection.
+    Network,
+}
+
+/// The code as axios and Node write it, such as `ERR_BAD_REQUEST`.
+pub fn Code.text(c: Code) -> str {
+    match c {
+        .BadRequest => "ERR_BAD_REQUEST",
+        .BadResponse => "ERR_BAD_RESPONSE",
+        .ConnAborted => "ECONNABORTED",
+        .TimedOut => "ETIMEDOUT",
+        .Canceled => "ERR_CANCELED",
+        .InvalidUrl => "ERR_INVALID_URL",
+        .TooManyRedirects => "ERR_FR_TOO_MANY_REDIRECTS",
+        .RedirectionFailure => "ERR_FR_REDIRECTION_FAILURE",
+        .Decompress => "Z_DATA_ERROR",
+        .FormDataDepthExceeded => "ERR_FORM_DATA_DEPTH_EXCEEDED",
+        .ConnRefused => "ECONNREFUSED",
+        .ConnReset => "ECONNRESET",
+        .NotFound => "ENOTFOUND",
+        .Tls => "ERR_TLS",
+        .Network => "ERR_NETWORK",
+    }
+}
+
+impl std.Show for Code { fn show(x: Self, mut s: str) { s.push(x.text()) } }
+
+/// A failed request. `response` is there if the server answered.
+pub struct Error {
+    pub code: Code,
+    pub message: str,
+    pub response: Option<Response> = .None,
+}
+
+/// The status of the response, if there was one.
+pub fn Error.status(e: Error) -> Option<u16> {
+    match e.response { .Some(r) => .Some(r.status), .None => .None }
+}
+
+pub fn Error.is_cancel(e: Error) -> bool { e.code == .Canceled }
+
+/// Code and message only: bodies and headers can hold secrets.
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.code.text()); s.push(": "); s.push(x.message) }
+}

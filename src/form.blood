@@ -1,0 +1,164 @@
+namespace axo
+
+/// One field of a `FormData`.
+pub struct Part {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub filename: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+}
+
+/// Fields and files for a `multipart/form-data` body.
+pub struct FormData { priv parts: Vec<Part> }
+
+pub fn FormData.new() -> FormData { FormData { parts: [] } }
+
+/// Adds a text field. Line breaks are sent as CRLF, as browsers do.
+pub fn FormData.append(mut f: FormData, name: str, value: str) {
+    let text = value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    f.parts.push(Part { name: name.clone(), data: std.bytes.of_str(text) })
+}
+
+pub fn FormData.append_file(mut f: FormData, name: str, filename: str, content_type: str, data: Vec<u8>) {
+    f.parts.push(Part { name: name.clone(), data: data.clone(), filename: .Some(filename.clone()), content_type: .Some(content_type.clone()) })
+}
+
+pub fn FormData.parts(f: FormData) -> [Part] { f.parts.view_of() }
+
+/// A boundary no field contains, so a field can never end the body early.
+priv fn free_boundary(f: FormData) -> str {
+    loop (n: u64 = 0) {
+        let mark = "axo-boundary-${std.text.fmt_hex_u64(n, 16)}"
+        let taken = false
+        for part in f.parts {
+            if std.bytes.find(part.data, 0, part.data.len(), mark) < part.data.len() { taken = true }
+        }
+        if !taken { break mark }
+        continue(n + 1)
+    }
+}
+
+priv fn quote(name: str) -> str {
+    name.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")
+}
+
+priv fn write_parts(f: FormData, boundary: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for part in f.parts {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${quote(part.name)}\"")
+        if part.filename is .Some(filename) { out.push_str("; filename=\"${quote(filename)}\"") }
+        out.push_str("\r\n")
+        if part.content_type is .Some(kind) { out.push_str("Content-Type: ${clean(kind)}\r\n") }
+        out.push_str("\r\n")
+        out.push_bytes(part.data)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Nested values as flat names and values, the way axios names them: `user[name]`, `ids[]`.
+/// `null` is left out. A value under a name ending in `{}` is written as JSON.
+priv fn flatten(value: std.json.Value, options: Serializer) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = []
+    walk(value, [], 0, options, mut out)?
+    out
+}
+
+priv fn walk(value: std.json.Value, path: Vec<str>, depth: u64, options: Serializer, mut out: Vec<(str, str)>) -> () fails { Error } {
+    check_depth(depth, options)?
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() { field(keys[i].trim(), values[i], path, depth, options, mut out)? },
+        .List(items) => for i in 0..items.len() { field("$i", items[i], path, depth, options, mut out)? },
+        _ => {},
+    }
+}
+
+priv fn field(key: str, value: std.json.Value, path: Vec<str>, depth: u64, options: Serializer, mut out: Vec<(str, str)>) -> () fails { Error } {
+    if value.is_null() { return }
+    let nested = value.is_object() || value.is_array()
+    if nested && path.is_empty() {
+        if key.ends_with("{}") {
+            check_depth(depth_of(value), options)?
+            let name = if options.meta_tokens { key.clone() } else { key[0..key.len() - 2].clone() }
+            out.push((name, value.encode()))
+            return
+        }
+        if value is .List(items) {
+            let flat = true
+            for i in 0..items.len() { if items[i].is_object() || items[i].is_array() { flat = false } }
+            if flat || key.ends_with("[]") {
+                let name = unbracket(key)
+                for i in 0..items.len() {
+                    if items[i].is_null() { continue }
+                    let full = match options.indexes {
+                        .Brackets => "$name[]",
+                        .Numbers => if options.dots { "$name.$i" } else { "$name[$i]" },
+                        .None => name.clone(),
+                    }
+                    out.push((full, scalar(items[i])))
+                }
+                return
+            }
+        }
+    }
+    if nested {
+        let below = path.clone()
+        below.push(key.clone())
+        walk(value, below, depth + 1, options, mut out)?
+        return
+    }
+    out.push((render(path, key, options.dots), scalar(value)))
+}
+
+priv fn render(path: Vec<str>, key: str, dots: bool) -> str {
+    if path.is_empty() { return key.clone() }
+    let out = unbracket(path[0])
+    for i in 1..path.len() + 1 {
+        let token = unbracket(if i < path.len() { path[i].clone() } else { key.clone() })
+        out.push(if dots { ".$token" } else { "[$token]" })
+    }
+    out
+}
+
+priv fn unbracket(key: str) -> str { if key.ends_with("[]") { key[0..key.len() - 2].clone() } else { key.clone() } }
+
+priv fn scalar(value: std.json.Value) -> str {
+    // Objects and lists get here only from a list named `x[]`; axios leaves them to JavaScript's `String()`.
+    match value {
+        .Str(text) => text.clone(),
+        .Null => "",
+        .Object { .. } => "[object Object]",
+        .List(items) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(scalar(items[i])) }
+            std.text.join(parts, ",")
+        },
+        _ => value.encode(),
+    }
+}
+
+priv fn depth_of(value: std.json.Value) -> u64 {
+    let below: u64 = 0
+    match value {
+        .Object { values, .. } => for i in 0..values.len() { below = std.num.max(below, depth_of(values[i])) },
+        .List(items) => for i in 0..items.len() { below = std.num.max(below, depth_of(items[i])) },
+        _ => return 0,
+    }
+    below + 1
+}
+
+priv fn check_depth(depth: u64, options: Serializer) -> () fails { Error } {
+    if depth > options.max_depth {
+        fail Error {
+            code: .FormDataDepthExceeded,
+            message: "Object is too deeply nested ($depth levels). Max depth: ${options.max_depth}",
+        }
+    }
+}
+
+priv fn write_pairs(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for pair in pairs { parts.push("${encode_form(pair.0)}=${encode_form(pair.1)}") }
+    std.text.join(parts, "&")
+}

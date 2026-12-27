@@ -1,0 +1,141 @@
+namespace axo
+
+/// The body of a request as bytes, with the headers it needs set on `headers`.
+priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Option<Vec<u8>> fails { Error } {
+    let kind = headers.get("Content-Type") ?? ""
+    let is_json = kind.contains("application/json")
+    match data {
+        .Empty => if is_json { .Some(std.bytes.of_str("null")) } else { .None },
+        .Bytes(bytes) => .Some(bytes.clone()),
+        .Search(pairs) => {
+            headers.set_default("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+            .Some(std.bytes.of_str(write_pairs(pairs)))
+        },
+        .Form(form) => {
+            if is_json { return .Some(std.bytes.of_str(form_json(form).encode())) }
+            .Some(write_form(form, mut headers))
+        },
+        .Text(text) => {
+            if !is_json { return if text.is_empty() { .None } else { .Some(std.bytes.of_str(text)) } }
+            // Text that is JSON already is sent as it is, any other text as a JSON string.
+            match try std.json.Value.parse(text) {
+                .Ok(_) => .Some(std.bytes.of_str(text.trim())),
+                .Err(_) => .Some(std.bytes.of_str(std.json.Value.Str(text.clone()).encode())),
+            }
+        },
+        .Json(value) => {
+            let nested = value.is_object() || value.is_array()
+            if nested && kind.contains("application/x-www-form-urlencoded") {
+                return .Some(std.bytes.of_str(write_pairs(flatten(value, config.form_serializer ?? Serializer {})?)))
+            }
+            if nested && kind.contains("multipart/form-data") {
+                let form = FormData.new()
+                for pair in flatten(value, config.form_serializer ?? Serializer {})? {
+                    form.parts.push(Part { name: pair.0.clone(), data: std.bytes.of_str(pair.1) })
+                }
+                return .Some(write_form(form, mut headers))
+            }
+            if nested || is_json {
+                headers.set_default("Content-Type", "application/json")
+                return .Some(std.bytes.of_str(value.encode()))
+            }
+            match value {
+                .Str(text) => if text.is_empty() { .None } else { .Some(std.bytes.of_str(text)) },
+                .Null => .None,
+                .Bool(on) if !on => .None,
+                .Number(n) if n.text == "0" => .None,
+                _ => fail Error {
+                    code: .BadRequest,
+                    message: "Data after transformation must be a string, an ArrayBuffer, a Buffer, or a Stream",
+                },
+            }
+        },
+    }
+}
+
+priv fn write_form(form: FormData, mut headers: Headers) -> Vec<u8> {
+    let boundary = free_boundary(form)
+    headers.set("Content-Type", "multipart/form-data; boundary=$boundary")
+    write_parts(form, boundary)
+}
+
+/// A form as a JSON object: `user[name]` becomes an object, a repeated name a list.
+priv fn form_json(form: FormData) -> std.json.Value {
+    let root = Node { items: [] }
+    for part in form.parts {
+        let path: Vec<str> = []
+        let at: u64 = 0
+        let name = part.name
+        while at < name.len() {
+            let from = at
+            while at < name.len() && name.byte(at) != '[' && name.byte(at) != ']' && name.byte(at) != '.' { at += 1 }
+            if at > from || (at < name.len() && name.byte(at) == ']' && at > 0 && name.byte(at - 1) == '[') {
+                path.push(name[from..at].clone())
+            }
+            at += 1
+        }
+        if !path.is_empty() { root.add(path, 0, std.text.from_utf8_lossy(part.data)) }
+    }
+    root.value()
+}
+
+/// A tree of names being built from form fields.
+priv struct Node { text: Option<str> = .None, items: Vec<(str, Node)>, list: bool = false }
+
+priv fn Node.add(mut n: Node, path: Vec<str>, at: u64, text: str) {
+    if at == path.len() { n.text = .Some(text.clone()); return }
+    let key = path[at].clone()
+    if key.is_empty() { n.list = true; key = "${n.items.len()}" }
+    let slot = n.items.len()
+    for i in 0..n.items.len() { if n.items[i].0 == key { slot = i } }
+    if slot < n.items.len() && at + 1 == path.len() {
+        // The same name again: collect the values in a list.
+        if n.items[slot].1.text is .Some(first) {
+            let kept = first.clone()
+            n.items[slot].1 = Node { items: [("0", Node { text: .Some(kept), items: [] })], list: true }
+        }
+        let next = "${n.items[slot].1.items.len()}"
+        n.items[slot].1.items.push((next, Node { text: .Some(text.clone()), items: [] }))
+        return
+    }
+    if slot == n.items.len() { n.items.push((key, Node { items: [] })) }
+    n.items[slot].1.add(path, at + 1, text)
+}
+
+priv fn Node.value(n: Node) -> std.json.Value {
+    if n.text is .Some(text) { return .Str(text.clone()) }
+    if n.list {
+        let items: Vec<std.json.Value> = []
+        for item in n.items { items.push(item.1.value()) }
+        return .List(items.items)
+    }
+    let out = object()
+    for item in n.items { out.push(item.0, item.1.value()) }
+    out.finish()
+}
+
+/// A response body before it is read as JSON: bytes if they were asked for, otherwise text without a
+/// byte order mark.
+priv fn raw_body(move bytes: Vec<u8>, config: Config) -> Data {
+    if config.response_type is .Some(.Bytes) { return .Bytes(bytes) }
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    .Text(text)
+}
+
+/// `raw` as axios hands it over: JSON when it reads as JSON, otherwise text.
+priv fn read_body(raw: Data, config: Config) -> Data fails { Error } {
+    if raw is .Text(text) {
+        let flags = config.transitional ?? Transitional {}
+        let wanted = config.response_type is .Some(.Json)
+        if text.is_empty() || !(wanted || (flags.forced_json_parsing && config.response_type.is_none())) {
+            return raw.clone()
+        }
+        return match try std.json.Value.parse(text) {
+            .Ok(value) => .Json(value.clone()),
+            .Err(e) if wanted && !flags.silent_json_parsing => fail Error { code: .BadResponse, message: "$e" },
+            .Err(_) => raw.clone(),
+        }
+    }
+    raw.clone()
+}

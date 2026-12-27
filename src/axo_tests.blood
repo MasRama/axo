@@ -1,0 +1,86 @@
+/// What a caller sees without a network. How axo compares with axios is tested in `conformance`.
+namespace axo
+
+priv fn answer(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [http.StubRoute { matcher: .Any, reply: .Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }],
+    }
+}
+priv fn refusal(kind: http.RequestError) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [http.StubRoute { matcher: .Any, reply: .Err { kind: kind.clone() } }] }
+}
+priv fn failure() -> Error needs { http.Client, std.sys.Clock } fails { std.NotFound } {
+    match try get("https://api.test/", timeout: .Some(10)) { .Ok(_) => fail std.NotFound {}, .Err(e) => e.clone() }
+}
+
+@derive(std.Json)
+priv struct User { id: u64, name: str }
+
+test "a response is read into a type" {
+    provide { std.sys.Clock.Live, http.Client.Stub(answer(200, "{\"id\":7,\"name\":\"Ada\"}")) } {
+        let r = get("https://api.test/users/7")?
+        assert r.status == 200
+        let user = r.json<User>()?
+        assert user.id == 7 && user.name == "Ada"
+        assert (try { r.json<Vec<str>>()? }) is .Err(_)
+    }
+}
+
+test "a refused status is an error that keeps the response" {
+    provide { std.sys.Clock.Live, http.Client.Stub(answer(422, "{\"field\":\"name\"}")) } {
+        let e = failure()?
+        assert e.code == .BadRequest && e.status() == .Some(422)
+        assert "$e" == "ERR_BAD_REQUEST: Request failed with status code 422"
+        let ok = get("https://api.test/", validate_status: .Some(any_status))?
+        assert ok.text() == "{\"field\":\"name\"}"
+    }
+}
+
+test "transport failures get axios's codes" {
+    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Cancelled)) } {
+        let e = failure()?
+        assert e.is_cancel() && e.message == "canceled" && e.code.text() == "ERR_CANCELED"
+    }
+    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Timeout { phase: .Connect })) } {
+        let e = failure()?
+        assert e.code == .ConnAborted && e.message == "timeout of 10ms exceeded"
+    }
+    provide { std.sys.Clock.Live, http.Client.Stub(refusal(.Tls { kind: .UnknownCa, detail: "x" })) } {
+        assert failure()?.code == .Tls
+    }
+}
+
+test "headers match in any case and refuse a second line" {
+    let h = headers([("X-Trace", "1"), ("x-trace", "2\r\nEvil: 1")])
+    assert h.entries().len == 1
+    assert h.get("X-TRACE") == .Some("2Evil: 1")
+    h.disable("X-Trace")
+    assert !h.has("x-trace")
+    h.set_default("X-Trace", "3")
+    assert !h.has("x-trace")
+    assert h.delete("x-trace") && !h.delete("x-trace")
+}
+
+test "an ejected interceptor leaves the others alone" {
+    let api = create()
+    let first = api.request_interceptors.use(tagged)
+    let second = api.request_interceptors.use(tagged)
+    api.request_interceptors.eject(first)
+    api.request_interceptors.eject(first)
+    assert api.request_interceptors.items.len() == 1
+    api.request_interceptors.eject(second)
+    assert api.request_interceptors.items.len() == 0
+}
+priv fn tagged(move c: Config) -> Result<Config, Error> { .Ok(c) }
+
+test "a boundary never appears in a field" {
+    let f = FormData.new()
+    f.append("a", free_boundary(FormData.new()))
+    assert free_boundary(f) != free_boundary(FormData.new())
+}
+
+test "an address without a network" {
+    assert create(base_url: .Some("https://api.test/v1")).get_uri(url: .Some("/users"), params: .Some(params([("q", "a b")])))? == "https://api.test/v1/users?q=a+b"
+    assert target("http://u%40x:p@Host.test/a/../b?q='#f")?.url == "http://host.test/b?q=%27"
+    assert target("https://a.test/", "q='")?.url == "https://a.test/?q='"
+}

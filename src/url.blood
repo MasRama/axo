@@ -1,0 +1,189 @@
+namespace axo
+
+/// Bytes `encodeURIComponent` leaves alone.
+priv fn plain(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+priv fn push_percent(mut out: str, b: u8) {
+    out.push("%")
+    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+}
+
+/// `s` as axios writes it in a query string: `:`, `$` and `,` stay readable and a space is `+`.
+pub fn encode(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == ' ' { out.push("+") }
+        else if plain(b) || b == ':' || b == '$' || b == ',' { out.push_byte(b) }
+        else { push_percent(mut out, b) }
+    }
+    out
+}
+
+/// `s` as `application/x-www-form-urlencoded`.
+priv fn encode_form(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == ' ' { out.push("+") }
+        else if std.text.is_ascii_alnum(b) || b == '*' || b == '-' || b == '.' || b == '_' { out.push_byte(b) }
+        else { push_percent(mut out, b) }
+    }
+    out
+}
+
+/// Whether `url` starts with a scheme and `//`, or with `//`.
+pub fn is_absolute_url(url: str) -> bool {
+    if url.starts_with("//") { return true }
+    let at = url.find("://") ?? return false
+    if at == 0 || !std.text.is_ascii_alpha(url.byte(0)) { return false }
+    for i in 0..at {
+        let b = url.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+/// `relative` below `base`, with one slash between them.
+pub fn combine_urls(base: str, relative: str) -> str {
+    if relative.is_empty() { return base.clone() }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let start: u64 = 0
+    while start < relative.len() && relative.byte(start) == '/' { start += 1 }
+    "${base[0..end]}/${relative[start..relative.len()]}"
+}
+
+/// `http:example.com`, which URL parsers read in different ways, is refused as axios does.
+priv fn check_protocol(url: str) -> () fails { Error } {
+    let low = std.text.lower(url.trim())
+    let rest = if low.starts_with("https:") { low[6..low.len()].clone() }
+        else if low.starts_with("http:") { low[5..low.len()].clone() }
+        else { return }
+    if !rest.starts_with("//") {
+        fail Error { code: .InvalidUrl, message: "Invalid URL: missing \"//\" after protocol" }
+    }
+}
+
+priv fn full_path(config: Config) -> str fails { Error } {
+    let base = config.base_url ?? ""
+    let url = match config.url {
+        .Some(u) => u.clone(),
+        .None if base.is_empty() =>
+            fail Error { code: .InvalidUrl, message: "Invalid URL: url cannot be undefined when baseURL is not set" },
+        .None => "",
+    }
+    check_protocol(url)?
+    if !base.is_empty() && (!is_absolute_url(url) || !(config.allow_absolute_urls ?? true)) {
+        check_protocol(base)?
+        return combine_urls(base, url)
+    }
+    url
+}
+
+/// `url` with `params` added to its query. A fragment is dropped when there is something to add.
+pub fn build_url(url: str, params: std.json.Value, options: Serializer = Serializer {}) -> str fails { Error } {
+    add_query(url, write_query(params, options)?)
+}
+
+priv fn write_query(params: std.json.Value, options: Serializer) -> str fails { Error } {
+    if options.serialize is .Some(write) { return write(params).clone() }
+    let parts: Vec<str> = []
+    for pair in flatten(params, options)? { parts.push("${encode(pair.0)}=${encode(pair.1)}") }
+    std.text.join(parts, "&")
+}
+
+priv fn add_query(url: str, query: str) -> str {
+    if query.is_empty() { return url.clone() }
+    let end = url.find("#") ?? url.len()
+    let head = url[0..end].clone()
+    let sep = if head.contains("?") { "&" } else { "?" }
+    "$head$sep$query"
+}
+
+/// The full address of a request, `params` included, without sending it.
+priv fn uri(config: Config) -> str fails { Error } {
+    let path = full_path(config)?
+    match config.params {
+        .Some(params) => build_url(path, params, config.params_serializer ?? Serializer {})?,
+        .None => path,
+    }
+}
+
+/// An address ready for the wire: what URL parsers in browsers and Node escape is escaped, `.` and
+/// `..` are resolved, the fragment is dropped and the user info is split off.
+priv struct Target { url: str, auth: Option<Auth> }
+
+/// `query` is what `params` came to. It is added after `url` was escaped, so it is not escaped twice.
+priv fn target(url: str, query: str = "") -> Target fails { Error } {
+    let bad = Error { code: .InvalidUrl, message: "Invalid URL" }
+    let text = url.trim()
+    let scheme_end = text.find("://") ?? fail bad
+    let scheme = std.text.lower(text[0..scheme_end].clone())
+    if scheme != "http" && scheme != "https" {
+        fail Error { code: .BadRequest, message: "Unsupported protocol $scheme:" }
+    }
+    let end = text.find("#") ?? text.len()
+    let from = scheme_end + 3
+    let cut = from
+    while cut < end && text.byte(cut) != '/' && text.byte(cut) != '?' && text.byte(cut) != '\\' { cut += 1 }
+    let host = text[from..cut].clone()
+    let auth: Option<Auth> = .None
+    match try std.text.rsplit_once(host, "@") {
+        .Ok(halves) => {
+            let user = halves.before.clone()
+            let password = ""
+            let at = user.find(":") ?? user.len()
+            if at < user.len() { password = user[at + 1..user.len()].clone(); user = user[0..at].clone() }
+            auth = .Some(Auth { username: unescape(user), password: unescape(password) })
+            host = halves.after.clone()
+        },
+        .Err(_) => {},
+    }
+    let query_at = cut
+    while query_at < end && text.byte(query_at) != '?' { query_at += 1 }
+    let path = escape(text[cut..query_at].clone().replace("\\", "/"), "\"<>`{}^")
+    let own = escape(text[query_at..end].clone(), "\"<>'")
+    // Axios sends the characters below as they are. No address may hold them, and the transport refuses them.
+    let rest = escape(add_query("${dots(path)}$own", query), "\"<>\\^`{|}[]")
+    let clean = "$scheme://${std.text.lower(host)}$rest"
+    match try http.parse_url(clean) {
+        .Ok(_) => Target { url: clean, auth },
+        .Err(_) => fail bad,
+    }
+}
+
+priv fn unescape(s: str) -> str {
+    let out = ""
+    match try std.url.decode_component(s, mut out) { .Ok(_) => out, .Err(_) => s.clone() }
+}
+
+priv fn escape(s: str, special: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let bytes: [u8] = s
+    let specials: [u8] = special
+    for b in bytes {
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        if b <= 32 || b >= 127 || std.bytes.find_byte_opt(specials, b).is_some() { push_percent(mut out, b) } else { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn dots(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let last = i + 1 == parts.len()
+        let part = parts[i].replace("%2e", ".").replace("%2E", ".")
+        if part == ".." {
+            let _ = out.pop() ?? ""
+            if last { out.push("") }
+        } else if part == "." {
+            if last { out.push("") }
+        } else { out.push(parts[i].clone()) }
+    }
+    "/${std.text.join(out, "/")}"
+}

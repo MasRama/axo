@@ -1,0 +1,245 @@
+/// Runs one conformance case with axo: reads the case as JSON on stdin and writes what came out of
+/// it as JSON on stdout. `run.mjs` does the same with axios and compares the two.
+namespace conformance
+
+priv fn text(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(x) => x.as_str(), .None => .None } }
+priv fn number(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None } }
+priv fn flag(v: std.json.Value, key: str) -> Option<bool> { match v.get_view(key) { .Some(x) => x.as_bool(), .None => .None } }
+
+priv fn method(name: str) -> http.Method {
+    match std.text.lower(name) {
+        "post" => .Post, "put" => .Put, "patch" => .Patch, "delete" => .Delete,
+        "head" => .Head, "options" => .Options, "query" => .Query, _ => .Get,
+    }
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}
+
+priv fn headers(v: std.json.Value) -> axo.Headers {
+    let out = axo.Headers.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Bool(on) && !on { out.disable(keys[i]) }
+            else if values[i].is_array() { out.set_all(keys[i], strings(values[i])) }
+            else { out.set(keys[i], values[i].as_str() ?? values[i].encode()) }
+        }
+    }
+    out
+}
+
+priv fn serializer(v: std.json.Value) -> axo.Serializer {
+    axo.Serializer {
+        dots: flag(v, "dots") ?? false,
+        indexes: match v.get_view("indexes") {
+            .Some(x) if x.is_null() => .None,
+            .Some(x) if x.is_bool() && (x.as_bool() ?? false) => .Numbers,
+            _ => .Brackets,
+        },
+        meta_tokens: flag(v, "metaTokens") ?? true,
+        max_depth: number(v, "maxDepth") ?? 100,
+    }
+}
+
+priv fn below_500(status: u16) -> bool { status < 500 }
+priv fn only_404(status: u16) -> bool { status == 404 }
+
+priv fn data(v: std.json.Value) -> axo.Data {
+    if v.get_view("@search") is .Some(pairs) {
+        let out: Vec<(str, str)> = []
+        for i in 0..pairs.len() { if pairs.at_view(i) is .Some(p) { let two = strings(p); out.push((two[0].clone(), two[1].clone())) } }
+        return .Search(out)
+    }
+    if v.get_view("@form") is .Some(parts) {
+        let form = axo.FormData.new()
+        for i in 0..parts.len() {
+            if parts.at_view(i) is .Some(p) {
+                let f = strings(p)
+                if f.len() == 2 { form.append(f[0], f[1]) } else { form.append_file(f[0], f[2], f[3], std.bytes.of_str(f[1])) }
+            }
+        }
+        return .Form(form)
+    }
+    if v.get_view("@bytes") is .Some(b) { return .Bytes(std.bytes.of_str(b.as_str() ?? "")) }
+    if v is .Str(s) { return .Text(s.clone()) }
+    .Json(v.clone())
+}
+
+priv fn upper(move d: axo.Data, mut h: axo.Headers) -> axo.Data {
+    h.set("X-Transformed", "yes")
+    match move d { .Text(t) => .Text(std.text.upper(t)), other => other }
+}
+priv fn wrap(move d: axo.Data, h: axo.Headers, status: u16) -> axo.Data {
+    match move d { .Text(t) => .Text("[$status ${h.get("x-kind") ?? "-"}] $t"), other => other }
+}
+
+priv fn config(v: std.json.Value) -> axo.Config {
+    axo.Config {
+        url: text(v, "url"),
+        method: match text(v, "method") { .Some(m) => .Some(method(m)), .None => .None },
+        base_url: text(v, "baseURL"),
+        allow_absolute_urls: flag(v, "allowAbsoluteUrls"),
+        params: match v.get_view("params") { .Some(p) => .Some(p.to_owned()), .None => .None },
+        params_serializer: match v.get_view("paramsSerializer") { .Some(p) => .Some(serializer(p)), .None => .None },
+        form_serializer: match v.get_view("formSerializer") { .Some(p) => .Some(serializer(p)), .None => .None },
+        data: match v.get_view("data") { .Some(d) => data(d), .None => .Empty },
+        headers: match v.get_view("headers") { .Some(h) => headers(h), .None => axo.Headers.new() },
+        auth: match v.get_view("auth") {
+            .Some(a) => .Some(axo.Auth { username: text(a, "username") ?? "", password: text(a, "password") ?? "" }),
+            .None => .None,
+        },
+        timeout: number(v, "timeout"),
+        timeout_error_message: text(v, "timeoutErrorMessage"),
+        response_type: match text(v, "responseType") {
+            .Some(t) => match t { "json" => .Some(.Json), "text" => .Some(.Text), "arraybuffer" => .Some(.Bytes), _ => .None },
+            .None => .None,
+        },
+        validate_status: match text(v, "validateStatus") {
+            .Some(t) => match t { "any" => .Some(axo.any_status), "below500" => .Some(below_500), "only404" => .Some(only_404), _ => .None },
+            .None => .None,
+        },
+        max_redirects: number(v, "maxRedirects"),
+        sensitive_headers: match v.get_view("sensitiveHeaders") { .Some(s) => .Some(strings(s)), .None => .None },
+        max_content_length: number(v, "maxContentLength"),
+        max_body_length: number(v, "maxBodyLength"),
+        decompress: flag(v, "decompress"),
+        transitional: match v.get_view("transitional") {
+            .Some(t) => .Some(axo.Transitional {
+                silent_json_parsing: flag(t, "silentJSONParsing") ?? true,
+                forced_json_parsing: flag(t, "forcedJSONParsing") ?? true,
+                clarify_timeout_error: flag(t, "clarifyTimeoutError") ?? false,
+                legacy_interceptor_req_res_ordering: flag(t, "legacyInterceptorReqResOrdering") ?? true,
+            }),
+            .None => .None,
+        },
+        transform_request: if text(v, "transformRequest").is_some() { .Some([upper]) } else { .None },
+        transform_response: if text(v, "transformResponse").is_some() { .Some([wrap]) } else { .None },
+    }
+}
+
+priv fn failure(message: str) -> axo.Error { axo.Error { code: .Canceled, message: message.clone() } }
+
+priv fn mark(mut c: axo.Config, name: str) {
+    c.headers.set("X-Order", "${c.headers.get("X-Order") ?? ""}$name")
+}
+priv fn req_a(move c: axo.Config) -> Result<axo.Config, axo.Error> { mark(mut c, "a"); .Ok(c) }
+priv fn req_b(move c: axo.Config) -> Result<axo.Config, axo.Error> { mark(mut c, "b"); .Ok(c) }
+priv fn req_fail(move c: axo.Config) -> Result<axo.Config, axo.Error> { let _ = c; .Err(failure("stopped by request")) }
+priv fn req_url(move c: axo.Config) -> Result<axo.Config, axo.Error> { c.url = .Some("/changed"); .Ok(c) }
+priv fn is_get(c: axo.Config) -> bool { c.method is .Some(.Get) }
+
+priv fn res_a(move r: axo.Response) -> Result<axo.Response, axo.Error> { r.status_text.push("a"); .Ok(r) }
+priv fn res_b(move r: axo.Response) -> Result<axo.Response, axo.Error> { r.status_text.push("b"); .Ok(r) }
+priv fn res_fail(move r: axo.Response) -> Result<axo.Response, axo.Error> { let _ = r; .Err(failure("stopped by response")) }
+priv fn res_pass(move e: axo.Error) -> Result<axo.Response, axo.Error> { e.message.push("!"); .Err(e) }
+priv fn res_recover(move e: axo.Error) -> Result<axo.Response, axo.Error> {
+    match e.response { .Some(r) => .Ok(r.clone()), .None => .Err(e.clone()) }
+}
+
+priv fn attach(mut api: axo.Instance, v: std.json.Value) {
+    if v.get_view("request") is .Some(names) {
+        for name in strings(names) {
+            let _ = match name {
+                "a" => api.request_interceptors.use(req_a),
+                "b" => api.request_interceptors.use(req_b),
+                "fail" => api.request_interceptors.use(req_fail),
+                "url" => api.request_interceptors.use(req_url),
+                "a-on-get" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_a), run_when: .Some(is_get) }),
+                _ => { let id = api.request_interceptors.use(req_a); api.request_interceptors.eject(id); id },
+            }
+        }
+    }
+    if v.get_view("response") is .Some(names) {
+        for name in strings(names) {
+            let _ = match name {
+                "a" => api.response_interceptors.use(res_a),
+                "b" => api.response_interceptors.use(res_b),
+                "fail" => api.response_interceptors.use(res_fail),
+                "pass" => api.response_interceptors.add(axo.Interceptor { rejected: .Some(res_pass) }),
+                _ => api.response_interceptors.add(axo.Interceptor { rejected: .Some(res_recover) }),
+            }
+        }
+    }
+}
+
+priv struct Members { keys: Vec<str>, values: Vec<std.json.Value> }
+priv fn Members.add(mut m: Members, key: str, move value: std.json.Value) { m.keys.push(key.clone()); m.values.push(value) }
+priv fn Members.value(move m: Members) -> std.json.Value { let Members { keys, values } = move m; .Object { keys: keys.items, values: values.items } }
+
+priv fn show_data(d: axo.Data) -> std.json.Value {
+    match d {
+        .Json(v) => v.clone(),
+        .Text(t) => .Str(t.clone()),
+        .Bytes(b) => { let m = Members { keys: [], values: [] }; m.add("@hex", .Str(std.text.to_hex(b))); m.value() },
+        _ => .Null,
+    }
+}
+
+priv fn show_response(r: axo.Response) -> std.json.Value {
+    let heads = Members { keys: [], values: [] }
+    for h in r.headers.entries() {
+        if h.name == "set-cookie" {
+            let all: Vec<std.json.Value> = h.values.map { v => std.json.Value.Str(v.clone()) }
+            heads.add(h.name, .List(all.items))
+        } else { heads.add(h.name, .Str(std.text.join(h.values, ", "))) }
+    }
+    let m = Members { keys: [], values: [] }
+    m.add("status", std.json.Value.from_u64(r.status.to_u64()))
+    m.add("statusText", .Str(r.status_text.clone()))
+    m.add("headers", heads.value())
+    m.add("data", show_data(r.data))
+    m.add("url", .Str(r.url.clone()))
+    m.value()
+}
+
+priv fn send(api: axo.Instance, case: std.json.Value) -> axo.Response needs { http.Client, std.sys.Clock } fails { axo.Error } {
+    let c = match case.get_view("config") { .Some(v) => config(v), .None => axo.Config {} }
+    let url = c.url ?? ""
+    match text(case, "call") ?? "request" {
+        "get" => api.get(url, c)?,
+        "delete" => api.delete(url, c)?,
+        "head" => api.head(url, c)?,
+        "options" => api.options(url, c)?,
+        "post" => api.post(url, c.data, c)?,
+        "put" => api.put(url, c.data, c)?,
+        "patch" => api.patch(url, c.data, c)?,
+        "query" => api.query(url, c.data, c)?,
+        "postForm" => api.post_form(url, c.data, c)?,
+        "putForm" => api.put_form(url, c.data, c)?,
+        "patchForm" => api.patch_form(url, c.data, c)?,
+        _ => api.request(c)?,
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { axo.Host, http.Client.Reactor(axo.live()) } {
+        let case = std.json.Value.parse(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?
+        let api = match case.get_view("create") { .Some(v) => axo.create(config(v)), .None => axo.create() }
+        if case.get_view("interceptors") is .Some(v) { attach(mut api, v) }
+        let out = Members { keys: [], values: [] }
+        if text(case, "call") is .Some(call) && call == "getUri" {
+            let c = match case.get_view("config") { .Some(v) => config(v), .None => axo.Config {} }
+            match try api.get_uri(c) {
+                .Ok(uri) => out.add("uri", .Str(uri.clone())),
+                .Err(e) => out.add("error", show_error(e)),
+            }
+        } else {
+            match try send(api, case) {
+                .Ok(r) => out.add("response", show_response(r)),
+                .Err(e) => out.add("error", show_error(e)),
+            }
+        }
+        std.sys.Stdio.write_out(out.value().encode())?
+    }
+}
+
+priv fn show_error(e: axo.Error) -> std.json.Value {
+    let m = Members { keys: [], values: [] }
+    m.add("code", .Str(e.code.text()))
+    m.add("message", .Str(e.message.clone()))
+    if e.response is .Some(r) { m.add("response", show_response(r)) }
+    m.value()
+}

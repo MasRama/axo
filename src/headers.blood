@@ -1,0 +1,99 @@
+namespace axo
+
+/// One header. Several values are sent on lines of their own. A disabled header has none and stops a
+/// default of the same name from being sent.
+pub struct Header { pub name: str, pub values: Vec<str>, pub disabled: bool = false }
+
+/// Request or response headers. Names match in any case and keep the spelling they were first set with.
+pub struct Headers { priv items: Vec<Header> }
+
+pub fn Headers.new() -> Headers { Headers { items: [] } }
+
+/// Headers from name and value pairs: `axo.headers([("X-Trace", "1")])`.
+pub fn headers(pairs: [(str, str)]) -> Headers {
+    let out = Headers.new()
+    for pair in pairs { out.set(pair.0, pair.1) }
+    out
+}
+
+priv fn Headers.at(h: Headers, name: str) -> Option<u64> {
+    let want = name.trim()
+    for i in 0..h.items.len() {
+        if std.text.eq_ignore_ascii_case(h.items[i].name, want) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Headers.put(mut h: Headers, name: str, move values: Vec<str>, disabled: bool) {
+    let key = name.trim()
+    if key.is_empty() { return }
+    match h.at(key) {
+        .Some(i) => {
+            h.items[i].values = values
+            h.items[i].disabled = disabled
+        },
+        .None => h.items.push(Header { name: key, values, disabled }),
+    }
+}
+
+/// Sets a header, replacing its earlier values. Control characters are removed from `value`.
+pub fn Headers.set(mut h: Headers, name: str, value: str) { h.put(name, [clean(value)], false) }
+
+/// Sets a header to several values, such as `Set-Cookie`.
+pub fn Headers.set_all(mut h: Headers, name: str, values: Vec<str>) {
+    h.put(name, values.map { v => clean(v) }, false)
+}
+
+/// Sets a header only if it is neither set nor disabled.
+pub fn Headers.set_default(mut h: Headers, name: str, value: str) {
+    if h.at(name).is_none() { h.set(name, value) }
+}
+
+/// Keeps a header from being sent, defaults such as `User-Agent` included.
+pub fn Headers.disable(mut h: Headers, name: str) { h.put(name, [], true) }
+
+/// Removes a header; `true` if there was one.
+pub fn Headers.delete(mut h: Headers, name: str) -> bool {
+    match h.at(name) {
+        .Some(i) => { let _ = h.items.try_remove(i); true },
+        .None => false,
+    }
+}
+
+/// The value of a header, several joined with `, `.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    match h.at(name) {
+        .Some(i) if !h.items[i].disabled => .Some(std.text.join(h.items[i].values, ", ")),
+        _ => .None,
+    }
+}
+
+pub fn Headers.has(h: Headers, name: str) -> bool { h.get(name).is_some() }
+
+/// The `Set-Cookie` values, one per cookie.
+pub fn Headers.get_set_cookie(h: Headers) -> Vec<str> {
+    match h.at("set-cookie") { .Some(i) => h.items[i].values.clone(), .None => [] }
+}
+
+/// Every header, in the order they were first set.
+pub fn Headers.entries(h: Headers) -> [Header] { h.items.view_of() }
+
+/// Sets every header of `more` on `h`.
+pub fn Headers.extend(mut h: Headers, more: Headers) {
+    for item in more.items { h.put(item.name, item.values.clone(), item.disabled) }
+}
+
+priv fn add_header(mut h: Headers, name: str, value: str) {
+    match h.at(name) {
+        .Some(i) => h.items[i].values.push(value.clone()),
+        .None => h.items.push(Header { name: name.clone(), values: [value.clone()] }),
+    }
+}
+
+priv fn clean(value: str) -> str {
+    let out = ""
+    for c in value.chars() {
+        if (c >= 32 || c == 9) && c != 127 { out.push_scalar(c) }
+    }
+    out.trim_matches(" \t")
+}

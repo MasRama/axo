@@ -1,0 +1,153 @@
+namespace axo
+
+/// Username and password for HTTP Basic authentication. Replaces any `Authorization` header.
+pub struct Auth { pub username: str, pub password: str = "" }
+
+/// How the elements of a list are named in a query string or a form.
+@derive(Copy, Eq, Show)
+pub enum Indexes {
+    /// `ids[]=1&ids[]=2`, the default.
+    Brackets,
+    /// `ids[0]=1&ids[1]=2`
+    Numbers,
+    /// `ids=1&ids=2`
+    None,
+}
+
+/// How nested values become the names of a query string or a form.
+@derive(Copy)
+pub struct Serializer {
+    /// `user.name` instead of `user[name]`.
+    pub dots: bool = false,
+    pub indexes: Indexes = .Brackets,
+    /// Keep the `{}` at the end of a name whose value is sent as JSON.
+    pub meta_tokens: bool = true,
+    /// Values nested deeper than this are refused.
+    pub max_depth: u64 = 100,
+    /// Writes the whole query string itself.
+    pub serialize: Option<fn(std.json.Value) -> str> = .None,
+}
+
+/// What the body of a response is turned into.
+@derive(Copy, Eq, Show)
+pub enum ResponseType { Json, Text, Bytes }
+
+/// The switches axios groups under `transitional`.
+@derive(Copy)
+pub struct Transitional {
+    /// With `response_type: .Json`, give back the text when it is not JSON instead of failing.
+    pub silent_json_parsing: bool = true,
+    /// Read any response as JSON when no `response_type` is set.
+    pub forced_json_parsing: bool = true,
+    /// Report a timeout as `ETIMEDOUT` instead of `ECONNABORTED`.
+    pub clarify_timeout_error: bool = false,
+    /// Run request interceptors last added first.
+    pub legacy_interceptor_req_res_ordering: bool = true,
+}
+
+/// Everything about a request. A field left out takes the value from the instance, then the default.
+pub struct Config {
+    pub url: Option<str> = .None,
+    pub method: Option<http.Method> = .None,
+    pub base_url: Option<str> = .None,
+    /// Use `url` as it is when it is absolute, even with a `base_url`. Default `true`.
+    pub allow_absolute_urls: Option<bool> = .None,
+    pub params: Option<std.json.Value> = .None,
+    pub params_serializer: Option<Serializer> = .None,
+    pub form_serializer: Option<Serializer> = .None,
+    pub data: Data = .Empty,
+    pub headers: Headers = Headers.new(),
+    pub auth: Option<Auth> = .None,
+    /// Milliseconds; `0`, the default, waits forever.
+    pub timeout: Option<u64> = .None,
+    pub timeout_error_message: Option<str> = .None,
+    pub response_type: Option<ResponseType> = .None,
+    /// Which statuses are a success. Default: 200 to 299. `axo.any_status` accepts all.
+    pub validate_status: Option<fn(u16) -> bool> = .None,
+    /// Default 21. `0` returns the redirect itself.
+    pub max_redirects: Option<u64> = .None,
+    /// Extra headers to drop when a redirect leaves the origin.
+    pub sensitive_headers: Option<Vec<str>> = .None,
+    /// Bytes allowed in a response after decompression. Default: no limit.
+    pub max_content_length: Option<u64> = .None,
+    /// Bytes allowed in a request body. Default: no limit.
+    pub max_body_length: Option<u64> = .None,
+    /// Decompress the response. Default `true`.
+    pub decompress: Option<bool> = .None,
+    pub transitional: Option<Transitional> = .None,
+    /// Replaces the step that turns `data` into a body.
+    pub transform_request: Option<Vec<fn(move Data, mut Headers) -> Data>> = .None,
+    /// Replaces the step that reads a response as JSON.
+    pub transform_response: Option<Vec<fn(move Data, Headers, u16) -> Data>> = .None,
+}
+
+priv fn pick<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if b.is_some() { b.clone() } else { a.clone() } }
+
+/// `request` on top of `defaults`, by axios's rules: `url`, `method` and `data` come from `request`
+/// alone, `headers` and `params` are merged, and anything else is taken from `request` if set.
+pub fn Config.merge(defaults: Config, request: Config) -> Config {
+    let headers = defaults.headers.clone()
+    headers.extend(request.headers)
+    Config {
+        url: request.url.clone(),
+        method: request.method,
+        base_url: pick(defaults.base_url, request.base_url),
+        allow_absolute_urls: pick(defaults.allow_absolute_urls, request.allow_absolute_urls),
+        params: merge_params(defaults.params, request.params),
+        params_serializer: pick(defaults.params_serializer, request.params_serializer),
+        form_serializer: pick(defaults.form_serializer, request.form_serializer),
+        data: request.data.clone(),
+        headers,
+        auth: pick(defaults.auth, request.auth),
+        timeout: pick(defaults.timeout, request.timeout),
+        timeout_error_message: pick(defaults.timeout_error_message, request.timeout_error_message),
+        response_type: pick(defaults.response_type, request.response_type),
+        validate_status: pick(defaults.validate_status, request.validate_status),
+        max_redirects: pick(defaults.max_redirects, request.max_redirects),
+        sensitive_headers: pick(defaults.sensitive_headers, request.sensitive_headers),
+        max_content_length: pick(defaults.max_content_length, request.max_content_length),
+        max_body_length: pick(defaults.max_body_length, request.max_body_length),
+        decompress: pick(defaults.decompress, request.decompress),
+        transitional: pick(defaults.transitional, request.transitional),
+        transform_request: pick(defaults.transform_request, request.transform_request),
+        transform_response: pick(defaults.transform_response, request.transform_response),
+    }
+}
+
+priv fn merge_params(a: Option<std.json.Value>, b: Option<std.json.Value>) -> Option<std.json.Value> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(merge_values(x, y)),
+        (.Some(x), .None) => .Some(x.clone()),
+        (.None, y) => y.clone(),
+    }
+}
+
+/// Objects merge key by key; any other value of `b` replaces the one in `a`.
+priv fn merge_values(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if !a.is_object() || !b.is_object() { return b.clone() }
+    let out = object()
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match b.get_view(keys[i]) {
+                .Some(theirs) => out.push(keys[i], merge_values(values[i], theirs)),
+                .None => out.push(keys[i], values[i]),
+            }
+        }
+    }
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if a.get_view(keys[i]).is_none() { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+/// For `validate_status`: every response is a success.
+pub fn any_status(status: u16) -> bool { status > 0 }
+
+priv fn status_ok(config: Config, status: u16) -> bool {
+    match config.validate_status {
+        .Some(accept) => accept(status),
+        .None => status >= 200 && status < 300,
+    }
+}

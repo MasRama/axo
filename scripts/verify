@@ -1,0 +1,13 @@
+#!/bin/sh
+# The checks a pull request must pass.
+set -eu
+cd "$(dirname "$0")/.."
+PATH="$HOME/.blood/bin:$PATH"
+export PATH
+blood pkg fetch
+blood check
+blood test
+blood build conformance.main -o conformance/axo-conformance
+cd conformance
+npm ci --ignore-scripts --no-audit --no-fund
+npm test

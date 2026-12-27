@@ -1,0 +1,74 @@
+namespace axo
+
+/// A request body, or the body of a response after it was read.
+pub enum Data {
+    Empty,
+    /// Sent as JSON, or as a form when the `Content-Type` header says so.
+    Json { value: std.json.Value },
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+    /// Name and value pairs, sent as `application/x-www-form-urlencoded`.
+    Search { pairs: Vec<(str, str)> },
+    /// Sent as `multipart/form-data`.
+    Form { form: FormData },
+}
+
+/// Any value that has `std.Json` as a JSON value, for `params` or a body.
+pub fn json<T: std.Json>(value: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode<T>(value)) ?? .Null
+}
+
+/// `value` as a JSON body: `axo.post(url, axo.body(user))`.
+pub fn body<T: std.Json>(value: T) -> Data { .Json(json<T>(value)) }
+
+/// An empty JSON object to add members to.
+priv fn object() -> std.json.ObjectBuilder {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    std.json.ObjectBuilder { keys: keys.items, values: values.items }
+}
+
+/// Name and value pairs as `params`. A name may be given more than once.
+pub fn params(pairs: [(str, str)]) -> std.json.Value {
+    let out = object()
+    for pair in pairs { out.push(pair.0, .Str(pair.1.clone())) }
+    out.finish()
+}
+
+/// What the server answered.
+pub struct Response {
+    pub data: Data,
+    pub status: u16,
+    pub status_text: str,
+    pub headers: Headers,
+    /// The config the request was made with.
+    pub config: Config,
+    /// The address that answered, after redirects.
+    pub url: str,
+    /// Milliseconds from sending the request to the end of the body.
+    pub duration: u64 = 0,
+}
+
+/// The body read into `T`. Fails with `Code.BadResponse` if it is something else.
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { Error } {
+    try {
+        match r.data {
+            .Json(value) => std.json.decode<T>(value.encode())?,
+            .Text(value) => std.json.decode<T>(value)?,
+            .Bytes(value) => std.json.decode_bytes<T>(value)?,
+            _ => std.json.decode<T>("")?,
+        }
+    } catch {
+        e => fail Error { code: .BadResponse, message: "$e", response: .Some(r.clone()) },
+    }
+}
+
+/// The body as text; JSON is written out again.
+pub fn Response.text(r: Response) -> str {
+    match r.data {
+        .Json(value) => value.encode(),
+        .Text(value) => value.clone(),
+        .Bytes(value) => std.text.from_utf8_lossy(value),
+        _ => "",
+    }
+}

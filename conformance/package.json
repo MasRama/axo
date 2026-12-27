@@ -1,0 +1,7 @@
+{
+  "name": "axo-conformance",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node run.mjs" },
+  "dependencies": { "axios": "1.23.0" }
+}
