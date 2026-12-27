@@ -36,22 +36,31 @@ pub fn main() fails { axo.Error, std.sys.IoError } {
 
 ## Install
 
-You need Linux and Blood 0.0.24.
-
-```sh
-blood pkg add https://github.com/MasRama/axo.git --branch main --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add http
-```
-
-Blood asks you to grant what a package's own dependencies may use. Add this to `package.blood`, then run `blood pkg lock`:
+You need Linux and Blood 0.0.24. Add axo and `http` to your `package.blood`, with what they and their own dependencies may use:
 
 ```blood
-grants: [
-    Grant { via: ["http", "schedule"], caps: [.Clock] }
-    Grant { via: ["http", "tls"], caps: [.Fs] }
-    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-]
+Package {
+    name: "demo"
+    entry: "demo.main"
+    src: "src"
+    toolchain: "0.0.24"
+    deps: [
+        Dep {
+            name: "axo"
+            source: .Git { url: "https://github.com/MasRama/axo.git", branch: "main" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
 ```
+
+Then run `blood pkg lock`. The example above is a whole program: put it in `src/main.blood` and start it with `blood run demo.main`.
 
 ## Use
 
