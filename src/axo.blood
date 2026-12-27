@@ -11,6 +11,9 @@ pub struct Interceptor<T> {
     pub rejected: Option<fn(move Error) -> Result<T, Error>> = .None,
     /// Skip this step when it returns `false`.
     pub run_when: Option<fn(Config) -> bool> = .None,
+    /// When every request step says so, a failed `fulfilled` goes to the `rejected` of the same step,
+    /// and if that succeeds the request is sent as it was before the step.
+    pub synchronous: bool = false,
 }
 
 /// The steps of an instance, in the order they were added.
@@ -55,10 +58,8 @@ pub struct Instance {
 
 /// A client whose requests start from `config`.
 pub fn create(config: Config = Config {}) -> Instance {
-    let headers = headers([("Accept", "application/json, text/plain, */*")])
-    headers.extend(config.headers)
     Instance {
-        defaults: Config { headers, ..config.clone() },
+        defaults: config.clone(),
         request_interceptors: Interceptors.new<Config>(),
         response_interceptors: Interceptors.new<Response>(),
     }
@@ -78,6 +79,12 @@ pub fn Instance.get_uri(api: Instance, config: Config = Config {}) -> str fails 
 pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
     let merged = Config.merge(api.defaults, config)
     if merged.method.is_none() { merged.method = .Some(api.defaults.method ?? .Get) }
+    if merged.method_name.is_some() { merged.method = .Some(.Query) }
+    let common = Headers.new()
+    for pair in merged.method_headers { if merged.method is .Some(m) && m == pair.0 && merged.method_name.is_none() { common.extend(pair.1) } }
+    common.extend(merged.headers)
+    common.set_default("Accept", "application/json, text/plain, */*")
+    merged.headers = common
     let newest_first = (merged.transitional ?? Transitional {}).legacy_interceptor_req_res_ordering
     let steps: Vec<Interceptor<Config>> = []
     for step in api.request_interceptors.items {
@@ -86,7 +93,8 @@ pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response n
     }
     if newest_first { steps.reverse() }
 
-    let ready: Result<Config, Error> = run(steps, .Ok(merged))
+    let together = for step in steps { if !step.synchronous { break false } } else { true }
+    let ready: Result<Config, Error> = if together { run_together(steps, merged) } else { run(steps, .Ok(merged)) }
     let answer: Result<Response, Error> = match move ready {
         .Ok(c) => try dispatch(move c),
         .Err(e) => .Err(e),
@@ -107,6 +115,22 @@ priv fn run<T>(steps: Vec<Interceptor<T>>, move first: Result<T, Error>) -> Resu
         }
     }
     now
+}
+
+priv fn run_together(steps: Vec<Interceptor<Config>>, first: Config) -> Result<Config, Error> {
+    let now = first.clone()
+    for step in steps {
+        let apply = step.fulfilled ?? continue
+        match apply(now.clone()) {
+            .Ok(next) => now = next.clone(),
+            .Err(e) => {
+                let recover = step.rejected ?? return .Err(e.clone())
+                if recover(e.clone()) is .Err(worse) { return .Err(worse.clone()) }
+                break
+            },
+        }
+    }
+    .Ok(now)
 }
 
 priv fn Config.aimed(config: Config, method: http.Method, url: str) -> Config {
@@ -168,3 +192,7 @@ pub fn options(url: str, config: Config = Config {}) -> Response needs { Adapter
 pub fn post(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().post(url, data, config)? }
 pub fn put(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().put(url, data, config)? }
 pub fn patch(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().patch(url, data, config)? }
+pub fn query(url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().query(url, data, config)? }
+pub fn post_form(url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().post_form(url, data, config)? }
+pub fn put_form(url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().put_form(url, data, config)? }
+pub fn patch_form(url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } { create().patch_form(url, data, config)? }

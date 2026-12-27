@@ -63,11 +63,11 @@ priv fn stream_error(code: u32) -> Fault {
 }
 
 /// Opens a stream for a request. The first one on a connection also starts HTTP/2 on it.
-fn Sock.open_stream(mut s: Sock, to: Target, method: http.Method, headers: Headers, length: Option<u64>, ends: bool, limit: Limit)
+fn Sock.open_stream(mut s: Sock, to: Target, method: str, headers: Headers, length: Option<u64>, ends: bool, limit: Limit)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
     let host = headers.get("Host") ?? Target.authority(to)
     let fields: Vec<http.H2Field> = [
-        http.H2Field.new(":method", method.name()), http.H2Field.new(":scheme", to.scheme),
+        http.H2Field.new(":method", method), http.H2Field.new(":scheme", to.scheme),
         http.H2Field.new(":authority", host), http.H2Field.new(":path", to.path),
     ]
     for h in headers.entries() {

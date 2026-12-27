@@ -83,6 +83,80 @@ pub fn Headers.extend(mut h: Headers, more: Headers) {
     for item in more.items { h.put(item.name, item.values.clone(), item.disabled) }
 }
 
+/// `h` with every header of `more` set on it.
+pub fn Headers.concat(h: Headers, more: Headers) -> Headers { let out = h.clone(); out.extend(more); out }
+
+/// Headers from lines such as `Content-Type: text/plain`. Only `Set-Cookie` keeps a value for each line.
+pub fn Headers.parse(text: str) -> Headers {
+    let out = Headers.new()
+    for line in text.split("\n") {
+        let colon = line.find(":") ?? continue
+        let name = std.text.lower(line[0..colon].trim())
+        let value = clean(line[colon + 1..line.len()].trim())
+        if name.is_empty() || SINGLE.contains(" $name ") && out.has(name) { continue }
+        if out.has(name) && name != "set-cookie" { out.set(name, "${out.get(name) ?? ""}, $value") } else { add_header(mut out, name, value) }
+    }
+    out
+}
+
+/// Removes the headers for which `wanted` holds, given their name and value; `true` if there were any.
+pub fn Headers.delete_where(mut h: Headers, wanted: fn(str, str) -> bool) -> bool {
+    let kept: Vec<Header> = []
+    let before = h.items.len()
+    for item in h.items { if !wanted(item.name, std.text.join(item.values, ", ")) { kept.push(item.clone()) } }
+    h.items = kept
+    h.items.len() < before
+}
+
+/// Removes every header.
+pub fn Headers.clear(mut h: Headers) { h.items.clear() }
+
+/// Writes the names the usual way: `content-type` becomes `Content-Type`.
+pub fn Headers.normalize(mut h: Headers) {
+    for i in 0..h.items.len() {
+        let out = ""
+        let start = true
+        let name = std.text.lower(h.items[i].name)
+        let bytes: [u8] = name
+        for b in bytes {
+            out.push_byte(if start && b >= 'a' && b <= 'z' { b - 32 } else { b })
+            start = !std.text.is_ascii_alnum(b) && b != '_'
+        }
+        h.items[i].name = out
+    }
+}
+
+/// The parts of a value such as `text/html; charset=utf-8`, with what follows their `=`.
+pub fn Headers.tokens(h: Headers, name: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for part in (h.get(name) ?? "").replace(";", ",").split(",") {
+        let equals: Option<u64> = try part.find("=")
+        let key = part[0..equals ?? part.len()].trim().clone()
+        if key.is_empty() { continue }
+        out.push((key, match equals { .Some(at) => .Some(part[at + 1..part.len()].trim().clone()), .None => .None }))
+    }
+    out
+}
+
+/// The headers as an object; one with several values has a list.
+pub fn Headers.to_json(h: Headers) -> std.json.Value {
+    let out = object()
+    for item in h.items {
+        if item.disabled { continue }
+        if item.values.len() == 1 && std.text.lower(item.name) != "set-cookie" { out.push(item.name, .Str(item.values[0].clone())); continue }
+        let all: Vec<std.json.Value> = item.values.map { v => std.json.Value.Str(v.clone()) }
+        out.push(item.name, .List(all.items))
+    }
+    out.finish()
+}
+
+/// `name: value` lines.
+pub fn Headers.to_text(h: Headers) -> str {
+    let lines: Vec<str> = []
+    for item in h.items { if !item.disabled { lines.push("${item.name}: ${std.text.join(item.values, ",")}") } }
+    std.text.join(lines, "\n")
+}
+
 priv fn add_header(mut h: Headers, name: str, value: str) {
     match h.at(name) {
         .Some(i) => h.items[i].values.push(value.clone()),

@@ -31,6 +31,12 @@ priv fn headers(v: std.json.Value) -> axo.Headers {
     out
 }
 
+priv fn method_headers(v: std.json.Value) -> Vec<(http.Method, axo.Headers)> {
+    let out: Vec<(http.Method, axo.Headers)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((method(keys[i]), headers(values[i]))) } }
+    out
+}
+
 priv fn serializer(v: std.json.Value) -> axo.Serializer {
     axo.Serializer {
         dots: flag(v, "dots") ?? false,
@@ -41,6 +47,8 @@ priv fn serializer(v: std.json.Value) -> axo.Serializer {
         },
         meta_tokens: flag(v, "metaTokens") ?? true,
         max_depth: number(v, "maxDepth") ?? 100,
+        encode: if text(v, "encode").is_some() { .Some(shout) } else { .None },
+        visitor: if text(v, "visitor").is_some() { .Some(visit) } else { .None },
     }
 }
 
@@ -55,6 +63,20 @@ priv fn mark_redirect(mut r: axo.Redirect) -> Result<(), axo.Error> {
 priv fn below_500(status: u16) -> bool { status < 500 }
 priv fn only_404(status: u16) -> bool { status == 404 }
 
+/// `$$` for every character, as the test encoder of `run.mjs` does it.
+priv fn shout(s: str) -> str { std.text.upper(s).replace(" ", "~") }
+priv fn visit(value: std.json.Value, key: str, path: Vec<str>) -> axo.Visit {
+    if key == "skip" { return .Skip }
+    if key == "list" { return .Write([("list", value.encode())]) }
+    if key == "deep" && !path.is_empty() { return .Into }
+    .Default
+}
+priv fn revive(key: str, value: std.json.Value) -> Option<std.json.Value> {
+    if key == "drop" { return .None }
+    if key == "n" { return .Some(std.json.Value.from_u64((value.as_u64() ?? 0) + 1)) }
+    .Some(value.clone())
+}
+
 priv fn data(v: std.json.Value) -> axo.Data {
     if v.get_view("@search") is .Some(pairs) {
         let out: Vec<(str, str)> = []
@@ -66,7 +88,7 @@ priv fn data(v: std.json.Value) -> axo.Data {
         for i in 0..parts.len() {
             if parts.at_view(i) is .Some(p) {
                 let f = strings(p)
-                if f.len() == 2 { form.append(f[0], f[1]) } else { form.append_file(f[0], f[2], f[3], std.bytes.of_str(f[1])) }
+                if f.len() == 2 { form.append(f[0], f[1]) } else if f.len() == 5 { form.append_path(f[0], f[2], f[3], f[4]) } else { form.append_file(f[0], f[2], f[3], std.bytes.of_str(f[1])) }
             }
         }
         return .Form(form)
@@ -89,6 +111,11 @@ priv fn wrap(move d: axo.Data, h: axo.Headers, status: u16) -> axo.Data {
 priv fn config(v: std.json.Value) -> axo.Config {
     axo.Config {
         url: text(v, "url"),
+        method_name: text(v, "verb"),
+        method_headers: match v.get_view("methodHeaders") { .Some(h) => method_headers(h), .None => [] },
+        parse_reviver: if text(v, "parseReviver").is_some() { .Some(revive) } else { .None },
+        redact: match v.get_view("redact") { .Some(s) => .Some(strings(s)), .None => .None },
+        serialize_error_response: flag(v, "serializeErrorResponse"),
         method: match text(v, "method") { .Some(m) => .Some(method(m)), .None => .None },
         base_url: text(v, "baseURL"),
         allow_absolute_urls: flag(v, "allowAbsoluteUrls"),
@@ -150,6 +177,7 @@ priv fn config(v: std.json.Value) -> axo.Config {
         family: match number(v, "family") { .Some(n) => if n == 4 { .Some(.V4) } else { .Some(.V6) }, .None => .None },
         lookup: if text(v, "lookup").is_some() { .Some(always_local) } else { .None },
         ca: text(v, "ca"),
+        server_name: text(v, "servername"),
         insecure_http_parser: flag(v, "insecureHTTPParser"),
         transitional: match v.get_view("transitional") {
             .Some(t) => .Some(axo.Transitional {
@@ -175,6 +203,8 @@ priv fn req_a(move c: axo.Config) -> Result<axo.Config, axo.Error> { mark(mut c,
 priv fn req_b(move c: axo.Config) -> Result<axo.Config, axo.Error> { mark(mut c, "b"); .Ok(c) }
 priv fn req_fail(move c: axo.Config) -> Result<axo.Config, axo.Error> { let _ = c; .Err(failure("stopped by request")) }
 priv fn req_url(move c: axo.Config) -> Result<axo.Config, axo.Error> { c.url = .Some("/changed"); .Ok(c) }
+priv fn req_forgive(move e: axo.Error) -> Result<axo.Config, axo.Error> { let _ = e; .Ok(axo.Config {}) }
+priv fn req_worse(move e: axo.Error) -> Result<axo.Config, axo.Error> { e.message.push("!"); .Err(e) }
 priv fn is_get(c: axo.Config) -> bool { c.method is .Some(.Get) }
 
 priv fn res_a(move r: axo.Response) -> Result<axo.Response, axo.Error> { r.status_text.push("a"); .Ok(r) }
@@ -194,6 +224,10 @@ priv fn attach(mut api: axo.Instance, v: std.json.Value) {
                 "fail" => api.request_interceptors.use(req_fail),
                 "url" => api.request_interceptors.use(req_url),
                 "a-on-get" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_a), run_when: .Some(is_get) }),
+                "sync-a" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_a), synchronous: true }),
+                "sync-fail" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_fail), synchronous: true }),
+                "sync-recover" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_fail), rejected: .Some(req_forgive), synchronous: true }),
+                "recover" => api.request_interceptors.add(axo.Interceptor { fulfilled: .Some(req_fail), rejected: .Some(req_worse), synchronous: true }),
                 _ => { let id = api.request_interceptors.use(req_a); api.request_interceptors.eject(id); id },
             }
         }
@@ -260,6 +294,11 @@ priv fn show_response(r: axo.Response) -> std.json.Value needs { axo.Adapter } {
 priv fn send(api: axo.Instance, case: std.json.Value) -> axo.Response needs { axo.Adapter } fails { axo.Error } {
     let c = match case.get_view("config") { .Some(v) => config(v), .None => axo.Config {} }
     let url = c.url ?? ""
+    if text(case, "call") is .Some(call) && call == "pipe" {
+        let source = c.clone()
+        source.response_type = .Some(.Stream)
+        return api.post("$url/copy", api.get(url, source)?.data, c)?
+    }
     match text(case, "call") ?? "request" {
         "get" => api.get(url, c)?,
         "delete" => api.delete(url, c)?,
@@ -313,7 +352,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
             for _ in 1..number(case, "times") ?? 1 { let _ = try send(api, case) }
             match try send_or_abort(api, case) {
                 .Ok(r) => out.add("response", show_response(r)),
-                .Err(e) => out.add("error", show_error(e)),
+                .Err(e) => { out.add("error", show_error(e)); if flag(case, "json") ?? false { out.add("json", e.to_json()) } },
             }
         }
         std.sys.Stdio.write_out(out.value().encode())?

@@ -11,6 +11,8 @@ priv struct Trip {
     proxy: Option<ProxyServer> = .None,
     /// The body came as a stream, so its length is not told, even when it is known by now.
     streamed: bool = false,
+    /// The written form, if the body is one.
+    pieces: Vec<Piece> = [],
 }
 
 priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
@@ -32,12 +34,26 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
     let headers = config.headers.clone()
     let data = config.data.clone()
     if data is .Text(text) { data = .Bytes(std.bytes.of_str(text)) }
-    if data is .Json(_) || data is .Search(_) || data is .Form(_) { fail wrong_data() }
+    if data is .Json(_) || data is .Search(_) { fail wrong_data() }
     let wanted = target(path, "")?
     let size = match data { .Bytes(b) => b.len(), _ => 0 }
     if data is .File(file) {
         size = match try std.sys.Fs.stat(file) { .Ok(s) => s.len, .Err(e) => fail explain(.Dial(e), Rules.of(config), .None) }
         if size > 0 { headers.set("Content-Type", "application/octet-stream") }
+        headers.set("Content-Length", "$size")
+    }
+    let pieces: Vec<Piece> = []
+    if data is .Form(form) {
+        // Nobody can put this boundary in a file beforehand.
+        let boundary = match try std.sys.Random.bytes(16) { .Ok(b) => "axo-${std.text.to_hex(b)}", .Err(_) => fail Error { code: .Network, message: "no random bytes" } }
+        pieces = write_parts(form, boundary)
+        for piece in pieces {
+            size += match piece {
+                .Bytes(b) => b.len(),
+                .File(path) => match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(e) => fail explain(.Dial(e), Rules.of(config), .None) },
+            }
+        }
+        headers.set("Content-Type", "multipart/form-data; boundary=$boundary")
         headers.set("Content-Length", "$size")
     }
     if config.max_body_length is .Some(max) && size > max { fail body_too_long() }
@@ -57,6 +73,7 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
     let first = Target.origin(now)
     let ms = config.timeout ?? 0
     let trip = Trip { config: config.clone(), limit: Limit { until: if ms > 0 { .Some(start + ms * 1_000_000) } else { .None }, signal: config.signal } }
+    trip.pieces = pieces
     trip.streamed = data is .Stream(_) || data is .Source(_)
     let h2 = uses_http2(config)
     let max_hops = if h2 { 0 } else { config.max_redirects ?? 21 }
@@ -156,7 +173,7 @@ priv fn route_key(trip: Trip, to: Target) -> str {
     let family = match c.family { .Some(.V4) => "4", .Some(.V6) => "6", .None => "" }
     let own = if c.lookup.is_some() { "own" } else { "" }
     let version = if uses_http2(c) { "h2" } else { "h1" }
-    "$version ${Target.origin(to)} $via $family $own ${c.ca ?? ""}"
+    "$version ${Target.origin(to)} $via $family $own ${c.server_name ?? ""} ${c.ca ?? ""}"
 }
 
 /// Opens a connection to the server, to its Unix socket or to the proxy in front of it.
@@ -174,9 +191,6 @@ priv fn connect(pool: std.sync.Mutex<Pool>, trip: Trip, to: Target) -> Sock
     }
     if trip.proxy is .Some(server) {
         let secure = server.protocol.starts_with("https")
-        if secure && to.scheme == "https" {
-            fail .Given(Error { code: .NotSupported, message: "https:// addresses through a proxy that itself speaks TLS are not supported" })
-        }
         let host = plain_brackets(server.host)
         let sock = Sock.dial(addresses(host, config)?, server.port ?? default_port(if secure { "https" } else { "http" }), trip.limit)?
         return if secure { Sock.secure(move sock, host, trusted(pool, config)?, false, trip.limit)? } else { sock }
@@ -193,7 +207,7 @@ priv fn secure_for(pool: std.sync.Mutex<Pool>, move sock: Sock, host: str, trip:
         .Ok(r) => r,
         .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
     }
-    let safe = Sock.secure(move sock, host, roots, h2, trip.limit)?
+    let safe = Sock.secure(move sock, trip.config.server_name ?? host, roots, h2, trip.limit)?
     if h2 && !safe.h2 {
         Sock.close(move safe)
         fail .Given(Error { code: .StreamCanceled, message: "The pending stream has been canceled (caused by: h2 is not supported)" })
@@ -247,11 +261,7 @@ priv fn tunnel(pool: std.sync.Mutex<Pool>, move sock: Sock, server: ProxyServer,
     }
     match move answer {
         .Ok(head) if head.status == 200 => {
-            let roots = match try trusted(pool, trip.config) {
-                .Ok(r) => r,
-                .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
-            }
-            (Sock.secure(move sock, to.host, roots, false, trip.limit)?, .None)
+            (secure_for(pool, move sock, to.host, trip)?, .None)
         },
         .Ok(head) => (sock, .Some(head)),
         .Err(e) => { let why = e.clone(); Sock.close(move sock); fail why },
@@ -268,13 +278,13 @@ priv fn round(
             .Bytes(b) if !trip.streamed || headers.has("Content-Length") => .Some(b.len()),
             _ => match headers.get("Content-Length") { .Some(text) => whole_number(text), .None => .None },
         }
-        Sock.open_stream(mut sock, to, method, headers, length, data is .Empty, trip.limit)?
+        Sock.open_stream(mut sock, to, verb(trip.config, method), headers, length, data is .Empty, trip.limit)?
         if !(data is .Empty) { send_all(pool, mut sock, std.bytes.Bytes.new(), data, false, length, to, trip, replay, mut kept)? }
         return Sock.hear_head(mut sock, trip.limit)?
     }
     let plain_proxy = trip.proxy.is_some() && to.scheme == "http"
     let head = std.bytes.Bytes.new()
-    head.push_str("${method.name()} ${if plain_proxy { Target.href(to) } else { to.path.clone() }} HTTP/1.1\r\n")
+    head.push_str("${verb(trip.config, method)} ${if plain_proxy { Target.href(to) } else { to.path.clone() }} HTTP/1.1\r\n")
     if !headers.has("Host") { head.push_str("Host: ${Target.authority(to)}\r\n") }
     if plain_proxy && trip.proxy is .Some(server) && server.auth is .Some(a) { head.push_str("Proxy-Authorization: ${basic(a)}\r\n") }
 
@@ -307,6 +317,11 @@ priv fn round(
     if sent is .Err(_) { reply.keep = false }
     if tunnelled || std.text.lower(headers.get("Connection") ?? "").contains("close") { reply.keep = false }
     reply
+}
+
+/// The method as it is sent.
+priv fn verb(config: Config, method: http.Method) -> str {
+    if method is .Query && config.method_name is .Some(name) { std.text.upper(name) } else { method.name() }
 }
 
 priv fn check_headers(headers: Headers) fails { Error } {
@@ -374,20 +389,21 @@ priv fn send_all(
                 up.sent = bytes.len()
             } else {
                 Sock.write(mut sock, head, up.limit)?
-                let at: u64 = 0
-                while at < bytes.len() {
-                    let end = std.num.min(at + piece_size(up.pace), bytes.len())
-                    Upload.piece(mut up, mut sock, bytes[at..end])?
-                    at = end
-                }
+                send_bytes(bytes, mut up, mut sock)?
             }
         },
         .File(path) => {
             Sock.write(mut sock, head, up.limit)?
-            let fd = match try std.sys.Fs.open(path, .Read) { .Ok(f) => f, .Err(e) => fail .Dial(e) }
-            let done = try send_file(fd, mut up, mut sock)
-            std.sys.Fs.close_quiet(move fd)
-            if done is .Err(e) { fail e.clone() }
+            send_file(path, mut up, mut sock)?
+        },
+        .Form(_) => {
+            Sock.write(mut sock, head, up.limit)?
+            for piece in trip.pieces {
+                match piece {
+                    .File(path) => send_file(path, mut up, mut sock)?,
+                    .Bytes(bytes) => send_bytes(bytes, mut up, mut sock)?,
+                }
+            }
         },
         .Stream(_) | .Source(_) => {
             Sock.write(mut sock, head, up.limit)?
@@ -428,18 +444,30 @@ priv fn wrong_length() -> Fault {
 /// Small enough that a limit on the speed is felt evenly.
 priv fn piece_size(pace: Pace) -> u64 { if pace.rate == 0 { READ_CHUNK } else { std.num.min(READ_CHUNK, std.num.max(pace.rate / 2, 1)) } }
 
-priv fn send_file(fd: std.os.Fd, mut up: Upload, mut sock: Sock)
+priv fn send_bytes(bytes: [u8], mut up: Upload, mut sock: Sock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Fault } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + piece_size(up.pace), bytes.len)
+        Upload.piece(mut up, mut sock, bytes[at..end])?
+        at = end
+    }
+}
+
+priv fn send_file(path: str, mut up: Upload, mut sock: Sock)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Aborts } fails { Fault } {
+    let fd = match try std.sys.Fs.open(path, .Read) { .Ok(f) => f, .Err(e) => fail .Dial(e) }
+    let done = try send_open(fd, mut up, mut sock)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn send_open(fd: std.os.Fd, mut up: Upload, mut sock: Sock)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Aborts } fails { Fault } {
     loop {
         let buffer = std.bytes.Bytes.with_capacity(READ_CHUNK)
         let n = match try std.sys.Fs.read_some(fd, mut buffer) { .Ok(n) => n, .Err(e) => fail .Io(e) }
         if n == 0 { return }
-        let at: u64 = 0
-        while at < buffer.len() {
-            let end = std.num.min(at + piece_size(up.pace), buffer.len())
-            Upload.piece(mut up, mut sock, buffer.view_range(at, end))?
-            at = end
-        }
+        send_bytes(buffer.view_of(), mut up, mut sock)?
     }
 }
 

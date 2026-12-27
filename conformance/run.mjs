@@ -145,7 +145,7 @@ async function fromJson(config = {}, events = {}) {
   if (d?.['@file']) c.data = await openAsBlob(d['@file']);
   if (d?.['@source']) c.data = Readable.from(d['@source'].split(' ').map((w) => Buffer.from(w)), { objectMode: false });
   if (c.ca && c.httpVersion === 2) { c.http2Options = { ...c.http2Options, ca: c.ca }; delete c.ca; }
-  if (c.ca) { c.httpsAgent = new https.Agent({ ca: c.ca, keepAlive: true }); delete c.ca; }
+  if (c.ca) { c.httpsAgent = new https.Agent({ ca: c.ca, keepAlive: true, ...(c.servername && { servername: c.servername }) }); delete c.ca; delete c.servername; }
   if (c.lookup) c.lookup = (host, options, done) => (options.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4));
   if (c.beforeRedirect === 'stop') c.beforeRedirect = () => stop('redirect refused');
   else if (c.beforeRedirect) c.beforeRedirect = (options, response, request) => { options.headers['X-Redirect'] = `${response.statusCode} ${options.method} ${request.url} ${response.headers['x-kind'] ?? '-'}`; };
@@ -157,10 +157,18 @@ async function fromJson(config = {}, events = {}) {
   if (d?.['@bytes'] !== undefined) c.data = Buffer.from(d['@bytes']);
   if (d?.['@form']) {
     c.data = new FormData();
-    for (const [name, value, filename, type] of d['@form']) {
-      if (filename) c.data.append(name, new Blob([value], { type }), filename);
+    for (const [name, value, filename, type, path] of d['@form']) {
+      if (path) c.data.append(name, await openAsBlob(path, { type }), filename);
+      else if (filename) c.data.append(name, new Blob([value], { type }), filename);
       else c.data.append(name, value);
     }
+  }
+  if (c.verb) { c.method = c.verb; delete c.verb; }
+  if (c.methodHeaders) { c.headers = { ...c.headers, ...c.methodHeaders }; delete c.methodHeaders; }
+  if (c.parseReviver) c.parseReviver = (key, value) => (key === 'drop' ? undefined : key === 'n' ? value + 1 : value);
+  for (const name of ['paramsSerializer', 'formSerializer']) {
+    if (c[name]?.encode) c[name] = { ...c[name], encode: (s) => String(s).toUpperCase().replaceAll(' ', '~') };
+    if (c[name]?.visitor) c[name] = { ...c[name], visitor: visit };
   }
   if (c.validateStatus) c.validateStatus = statuses[c.validateStatus];
   if (c.transformRequest) c.transformRequest = [(data, h) => { h.set('X-Transformed', 'yes'); return typeof data === 'string' ? data.toUpperCase() : data; }];
@@ -168,11 +176,21 @@ async function fromJson(config = {}, events = {}) {
   return c;
 }
 
+function visit(value, key, path, helpers) {
+  if (key === 'skip') return false;
+  if (key === 'list') { this.append('list', JSON.stringify(value)); return false; }
+  if (key === 'deep' && path) return true;
+  return helpers.defaultVisitor.call(this, value, key, path);
+}
+
 const stop = (message) => { throw new axios.AxiosError(message, 'ERR_CANCELED'); };
 const mark = (name) => (c) => { c.headers.set('X-Order', (c.headers.get('X-Order') ?? '') + name); return c; };
 const requestSteps = {
   a: [mark('a')], b: [mark('b')], fail: [() => stop('stopped by request')],
   url: [(c) => { c.url = '/changed'; return c; }],
+  'sync-a': [mark('a'), null, { synchronous: true }], 'sync-fail': [() => stop('stopped by request'), null, { synchronous: true }],
+  'sync-recover': [() => stop('stopped by request'), () => ({}), { synchronous: true }],
+  recover: [() => stop('stopped by request'), (e) => { e.message += '!'; throw e; }, { synchronous: true }],
   'a-on-get': [mark('a'), null, { runWhen: (c) => c.method === 'get' }],
 };
 const suffix = (name) => (r) => { r.statusText += name; return r; };
@@ -212,6 +230,12 @@ async function withAxios(test) {
   }
   const url = c.url ?? '';
   const call = test.call ?? 'request';
+  if (call === 'pipe') {
+    try {
+      const from = await api.get(url, { ...c, responseType: 'stream' });
+      return { response: await show(await api.post(`${url}/copy`, from.data, c)) };
+    } catch (e) { return { error: { code: e.code, message: e.message } }; }
+  }
   const send = () => (['post', 'put', 'patch', 'query', 'postForm', 'putForm', 'patchForm'].includes(call)
     ? api[call](url, c.data, c)
     : call === 'request' ? api.request(c) : api[call](url, c));
@@ -225,7 +249,7 @@ async function withAxios(test) {
     await new Promise(setImmediate);
     return { response, ...told() };
   } catch (e) {
-    return { error: { code: e.code ?? null, message: e.message, ...(e.response && { response: await show(e.response) }) }, ...told() };
+    return { error: { code: e.code ?? null, message: e.message, ...(e.response && { response: await show(e.response) }) }, ...(test.json && { json: JSON.parse(JSON.stringify(e)) }), ...told() };
   }
 }
 
@@ -297,6 +321,13 @@ async function observe(test, client) {
     const seen = { sent: server.seen.map(wire), connections: server.connections(), ...result };
     if (test.proxy) seen.proxied = server.proxied;
     if (test.atLeast) seen.slowEnough = took >= test.atLeast;
+    if (seen.json) {
+      // A config holds many more things, most of them axios's own.
+      const { message, name, code, status, response, config: c = {} } = seen.json;
+      const { url, method, baseURL, params, data, auth, timeout, redact, headers = {} } = c;
+      for (const h of ['User-Agent', 'Accept-Encoding', 'Content-Length']) delete headers[h];
+      seen.json = { message, name, code, status, response, config: { url, method, baseURL, params, data, auth, timeout, redact, headers } };
+    }
     if (test.anyMessage && seen.error) delete seen.error.message;
     if (test.anyConnections) delete seen.connections;
     if (test.anySent) delete seen.sent;

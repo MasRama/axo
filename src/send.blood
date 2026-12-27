@@ -10,11 +10,17 @@ priv fn dispatch(move config: Config) -> Response needs { Adapter } fails { Erro
     if config.transform_request is .Some(steps) {
         for i in 0..steps.len() { let step = steps[i]; ready.data = step(move ready.data, mut ready.headers).clone() }
     }
-    ready.data = write_body(ready.data, mut ready.headers, config)?
+    ready.data = match try write_body(ready.data, mut ready.headers, config) { .Ok(d) => d.clone(), .Err(e) => fail e.about(ready) }
     if method is .Post | .Put | .Patch { ready.headers.set_default("Content-Type", "application/x-www-form-urlencoded") }
     ready.method = .Some(method)
-    let answer = Adapter.send(ready)?
-    settle(move answer)?
+    let answer = match move (try Adapter.send(ready)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
+    match move (try settle(move answer)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
+}
+
+priv fn Error.about(e: Error, config: Config) -> Error {
+    let out = e.clone()
+    if out.config.is_none() { out.config = .Some(config.clone()) }
+    out
 }
 
 /// Applies `transform_response` and `validate_status`.

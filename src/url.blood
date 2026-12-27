@@ -92,7 +92,8 @@ pub fn build_url(url: str, params: std.json.Value, options: Serializer = Seriali
 priv fn write_query(params: std.json.Value, options: Serializer) -> str fails { Error } {
     if options.serialize is .Some(write) { return write(params).clone() }
     let parts: Vec<str> = []
-    for pair in flatten(params, options)? { parts.push("${encode(pair.0)}=${encode(pair.1)}") }
+    let escaped = options.encode ?? encode
+    for pair in flatten(params, options)? { parts.push("${escaped(pair.0)}=${escaped(pair.1)}") }
     std.text.join(parts, "&")
 }
 

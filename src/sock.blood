@@ -44,6 +44,9 @@ priv struct Sock {
     /// TLS agreed on HTTP/2.
     h2: bool = false,
     talk: Option<Talk> = .None,
+    /// TLS with a server behind a proxy that speaks TLS itself. `wire` holds what it has not read yet.
+    inner: Option<tls.Session> = .None,
+    wire: std.bytes.Bytes = std.bytes.Bytes.new(),
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     ended: bool = false,
 }
@@ -152,10 +155,12 @@ fn Sock.finish_dial(mut s: Sock, addr: std.sys.SocketAddr, limit: Limit) needs {
 /// Starts TLS as a client of `host`, on this connection.
 fn Sock.secure(move s: Sock, host: str, roots: tls.TrustStore, h2: bool, limit: Limit) -> Sock
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Aborts } fails { Fault } {
-    let Sock { line, poll, events, .. } = move s
+    if s.line is .Secure(_) { return Sock.nest(move s, host, roots, limit)? }
+    let Sock { line, poll, events, inner, .. } = move s
+    end_session(move inner)
     let fd = match move line {
         .Clear(fd) => fd,
-        other => { std.sys.Poll.close(mut poll) ?? (); shut_line(move other); fail .Canceled },
+        other => { std.sys.Poll.close(mut poll) ?? (); shut_line(move other); fail .Hangup },
     }
     let name = match try tls.ServerName.parse(host) {
         .Ok(n) => n,
@@ -197,8 +202,83 @@ fn Sock.secure(move s: Sock, host: str, roots: tls.TrustStore, h2: bool, limit: 
     }
 }
 
+/// TLS inside the TLS of a proxy.
+fn Sock.nest(move s: Sock, host: str, roots: tls.TrustStore, limit: Limit) -> Sock
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Aborts } fails { Fault } {
+    let name = match try tls.ServerName.parse(host) { .Ok(n) => n, .Err(_) => { Sock.close(move s); fail .BadName(host.clone()) } }
+    let seed = match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => bytes,
+        .Err(e) => { Sock.close(move s); fail .Io(std.sys.io_of(e.code, "random")) },
+    }
+    let config = tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }
+    s.wire = std.mem.replace(mut s.rx, std.bytes.Bytes.new())
+    let start = tls.TlsHandshake.client(move config, tls.array32(seed), std.sys.Clock.wall())
+    loop (hs: tls.TlsHandshake = start) {
+        let out = std.bytes.Bytes.new()
+        let step = try tls.TlsHandshake.step(move hs, mut s.wire, mut out)
+        // An alert is worth sending, but the failure it tells of matters more.
+        let sent = Sock.send_raw(mut s, out, limit)
+        match move step {
+            .Err(e) => { let why = e.clone(); Sock.close(move s); fail .Tls(why) },
+            .Ok(.Established { session, .. }) => {
+                let old: Option<tls.Session> = move s.inner
+                s.inner = .Some(session)
+                end_session(move old)
+                if sent is .Err(e) { let why = e.clone(); Sock.close(move s); fail why }
+                break s
+            },
+            .Ok(.NeedMore { hs: next }) => {
+                let got: Result<u64, Fault> = match sent {
+                    .Ok(_) => try read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit),
+                    .Err(e) => .Err(e.clone()),
+                }
+                match got {
+                    .Ok(n) if n > 0 => continue(next),
+                    .Ok(_) => { let _ = next.abort(); Sock.close(move s); fail .Hangup },
+                    .Err(e) => { let why = e.clone(); let _ = next.abort(); Sock.close(move s); fail why },
+                }
+            },
+        }
+    }
+}
+
+priv fn end_session(move inner: Option<tls.Session>) { match move inner { .Some(session) => session.abort(), .None => {} } }
+
+/// Reads what is in `wire` with the inner TLS. `true` when some of it is for `rx`.
+fn Sock.open_records(mut s: Sock, mut out: std.bytes.Bytes) -> bool fails { Fault } {
+    let before = s.rx.len()
+    let cur: Option<tls.Session> = move s.inner
+    match move cur {
+        .None => { s.inner = .None; false },
+        .Some(session) => {
+            let got: Result<(), tls.Error> = .Ok(())
+            loop {
+                match try session.open(mut s.wire, mut s.rx, mut out) {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.PeerClosed) => { s.ended = true; break },
+                    .Ok(_) => {},
+                    .Err(e) => { got = .Err(e.clone()); break },
+                }
+            }
+            s.inner = .Some(session)
+            if got is .Err(e) { fail .Tls(e.clone()) }
+            s.rx.len() > before
+        },
+    }
+}
+
 /// Waits for more to arrive in `rx`; `false` when the peer has closed.
 fn Sock.fill(mut s: Sock, limit: Limit) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    if s.inner.is_some() {
+        loop {
+            let out = std.bytes.Bytes.new()
+            let more = Sock.open_records(mut s, mut out)?
+            if out.len() > 0 { let _ = Sock.send_raw(mut s, out, limit) }
+            if more { return true }
+            if s.ended { return false }
+            if read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit)? == 0 { s.ended = true }
+        }
+    }
     if s.ended { return false }
     let n = read_line(mut s.line, mut s.poll, mut s.events, mut s.rx, limit)?
     if n == 0 { s.ended = true }
@@ -267,20 +347,39 @@ priv fn read_secure(move stream: tls.io.Stream, mut poll: std.sys.Poller, mut ev
 /// Sends `data`. What arrives meanwhile is kept in `rx`, so a server that answers while it still
 /// reads never waits for a client that only writes.
 fn Sock.write(mut s: Sock, data: std.bytes.Bytes, limit: Limit) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
-    let cur: Line = move s.line
-    match move cur {
-        .Closed => { s.line = .Closed; fail .Hangup },
-        .Clear { fd } => {
-            let sent = try write_clear(fd, mut s.poll, mut s.events, mut s.rx, mut s.ended, data, limit)
-            s.line = .Clear { fd }
-            if sent is .Err(e) { fail e.clone() }
-        },
-        .Secure { stream } => {
-            let (next, sent) = write_secure(move stream, mut s.poll, mut s.events, mut s.rx, mut s.ended, data, limit)
-            s.line = .Secure { stream: next }
-            if sent is .Err(e) { fail e.clone() }
+    let cur: Option<tls.Session> = move s.inner
+    let sent: Result<(), Fault> = match move cur {
+        .None => { s.inner = .None; Sock.send_raw(mut s, data, limit) },
+        .Some(session) => {
+            let out = std.bytes.Bytes.with_capacity(tls.sealed_len(data.len()))
+            let sealed = session.seal(data.view_of(), mut out)
+            s.inner = .Some(session)
+            match sealed { .Ok(_) => Sock.send_raw(mut s, out, limit), .Err(e) => .Err(.Tls(e.clone())) }
         },
     }
+    if sent is .Err(e) { fail e.clone() }
+}
+
+/// Sends `data` on the connection itself, beneath the inner TLS if there is one.
+fn Sock.send_raw(mut s: Sock, data: std.bytes.Bytes, limit: Limit) -> Result<(), Fault> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } {
+    let came = std.bytes.Bytes.new()
+    let ended = s.ended
+    let cur: Line = move s.line
+    let sent: Result<(), Fault> = match move cur {
+        .Closed => { s.line = .Closed; .Err(.Hangup) },
+        .Clear { fd } => {
+            let sent = try write_clear(fd, mut s.poll, mut s.events, mut came, mut ended, data, limit)
+            s.line = .Clear { fd }
+            sent
+        },
+        .Secure { stream } => {
+            let (next, sent) = write_secure(move stream, mut s.poll, mut s.events, mut came, mut ended, data, limit)
+            s.line = .Secure { stream: next }
+            sent
+        },
+    }
+    if s.line is .Secure(_) && s.inner.is_some() { s.wire.push_bytes(came.view_of()) } else { s.rx.push_bytes(came.view_of()); s.ended = ended }
+    sent
 }
 
 priv fn write_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut rx: std.bytes.Bytes, mut ended: bool, data: std.bytes.Bytes, limit: Limit)
@@ -346,7 +445,8 @@ fn Sock.is_quiet(mut s: Sock) -> bool needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 fn Sock.close(move s: Sock) needs { std.sys.Net, std.sys.Poll } {
-    let Sock { line, poll, .. } = move s
+    let Sock { line, poll, inner, .. } = move s
+    end_session(move inner)
     std.sys.Poll.close(mut poll) ?? ()
     shut_line(move line)
 }

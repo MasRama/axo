@@ -5,7 +5,7 @@ namespace axo
 /// answer without a network in tests, or stand in front of `axo.Http` to retry, log or sign.
 pub shareable service Adapter {
     /// `config` holds the request after interceptors and `transform_request`, with its body as
-    /// `.Empty`, `.Bytes`, `.File`, `.Stream` or `.Source`. The answer may have any status; its
+    /// `.Empty`, `.Bytes`, `.File`, `.Stream` or `.Source`, or as `.Form` if that has files from disk. The answer may have any status; its
     /// `data` is `.Bytes` or `.Stream`, before `transform_response`.
     fn send(config: Config) -> Response fails { Error };
     /// The next piece of a streamed body.

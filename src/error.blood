@@ -121,6 +121,8 @@ pub struct Error {
     pub code: Code,
     pub message: str,
     pub response: Option<Response> = .None,
+    /// The config of the request, once it was on its way.
+    pub config: Option<Config> = .None,
 }
 
 /// The status of the response, if there was one.

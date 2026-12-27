@@ -4,6 +4,8 @@ namespace axo
 priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Data fails { Error } {
     if data is .File(_) { headers.set_default("Content-Type", "application/octet-stream") }
     if data is .File(_) || data is .Stream(_) || data is .Source(_) { return data.clone() }
+    // A form with files from disk is written while it is sent.
+    if data is .Form(form) && has_paths(form) && !(headers.get("Content-Type") ?? "").contains("application/json") { return data.clone() }
     match write_bytes(data, mut headers, config)? { .Some(bytes) => .Bytes(bytes.clone()), .None => .Empty }
 }
 
@@ -22,7 +24,7 @@ priv fn write_bytes(data: Data, mut headers: Headers, config: Config) -> Option<
             .Some(std.bytes.of_str(write_pairs(pairs)))
         },
         .Form(form) => {
-            if is_json { return .Some(std.bytes.of_str(form_json(form).encode())) }
+            if is_json { return .Some(std.bytes.of_str(form_to_json(form).encode())) }
             .Some(write_form(form, mut headers))
         },
         .Text(text) => {
@@ -39,11 +41,7 @@ priv fn write_bytes(data: Data, mut headers: Headers, config: Config) -> Option<
                 return .Some(std.bytes.of_str(write_pairs(flatten(value, config.form_serializer ?? Serializer {})?)))
             }
             if nested && kind.contains("multipart/form-data") {
-                let form = FormData.new()
-                for pair in flatten(value, config.form_serializer ?? Serializer {})? {
-                    form.parts.push(Part { name: pair.0.clone(), data: std.bytes.of_str(pair.1) })
-                }
-                return .Some(write_form(form, mut headers))
+                return .Some(write_form(to_form_data(value, config.form_serializer ?? Serializer {})?, mut headers))
             }
             if nested || is_json {
                 headers.set_default("Content-Type", "application/json")
@@ -64,11 +62,15 @@ priv fn write_bytes(data: Data, mut headers: Headers, config: Config) -> Option<
 priv fn write_form(form: FormData, mut headers: Headers) -> Vec<u8> {
     let boundary = free_boundary(form)
     headers.set("Content-Type", "multipart/form-data; boundary=$boundary")
-    write_parts(form, boundary)
+    let out: Vec<u8> = []
+    for piece in write_parts(form, boundary) { if piece is .Bytes(bytes) { out.append_cloned(bytes) } }
+    out
 }
 
+priv fn has_paths(form: FormData) -> bool { for part in form.parts { if part.path.is_some() { return true } }; false }
+
 /// A form as a JSON object: `user[name]` becomes an object, a repeated name a list.
-priv fn form_json(form: FormData) -> std.json.Value {
+pub fn form_to_json(form: FormData) -> std.json.Value {
     let root = Node { items: [] }
     for part in form.parts {
         let path: Vec<str> = []
@@ -168,10 +170,28 @@ priv fn read_body(raw: Data, config: Config) -> Data fails { Error } {
             return raw.clone()
         }
         return match try std.json.Value.parse(text) {
-            .Ok(value) => .Json(value.clone()),
+            .Ok(value) => .Json(if config.parse_reviver.is_some() { revived("", value, config) ?? .Null } else { value.clone() }),
             .Err(e) if wanted && !flags.silent_json_parsing => fail Error { code: .BadResponse, message: "$e" },
             .Err(_) => raw.clone(),
         }
     }
     raw.clone()
+}
+
+/// Gives each value to the `parse_reviver`, the inner ones first.
+priv fn revived(key: str, value: std.json.Value, config: Config) -> Option<std.json.Value> {
+    let whole: std.json.Value = match value {
+        .Object { keys, values } => {
+            let out = object()
+            for i in 0..keys.len() { if revived(keys[i], values[i], config) is .Some(v) { out.push(keys[i], v.clone()) } }
+            out.finish()
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(revived("$i", items[i], config) ?? .Null) }
+            .List(out.items)
+        },
+        _ => value.clone(),
+    }
+    match config.parse_reviver { .Some(revive) => revive(key, whole).clone(), .None => .Some(whole) }
 }
