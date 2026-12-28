@@ -172,6 +172,28 @@ fn Exchange.next(mut x: Exchange) -> Option<Vec<u8>> needs { std.sys.Net, std.sy
     .None
 }
 
+/// The most to set aside for a body before any of it is there, whatever its server says.
+priv const MAX_AHEAD: u64 = 134_217_728;
+
+/// All of the body, decompressed.
+fn Exchange.rest(mut x: Exchange) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Events, Aborts } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    if !(x.unpack is .Plain) || !Body.is_bare(x.body) || x.pace.rate > 0 {
+        while Exchange.next(mut x)? is .Some(piece) { out.push_bytes(piece) }
+        return out
+    }
+    let max = x.rules.max
+    if x.body.left <= max { out.reserve(std.num.min(x.body.left, MAX_AHEAD)) }
+    while !x.body.done {
+        let limit = quiet_limit(x.rules)
+        let n = Body.pour(mut x.body, mut x.sock, mut out, limit)?
+        pass(mut x.pace, mut x.meter, n, limit)?
+        if out.len() > max { fail .TooLong }
+    }
+    if Meter.finish(mut x.meter, std.sys.Clock.now()) is .Some(event) { Events.progress(event) }
+    out
+}
+
 /// A body may take as long as it wants, as long as something keeps coming.
 priv fn quiet_limit(rules: Rules) -> Limit needs { std.sys.Clock } {
     Limit { until: if rules.timeout > 0 { .Some(std.sys.Clock.now() + rules.timeout * 1_000_000) } else { .None }, signal: rules.signal }

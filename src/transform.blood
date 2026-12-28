@@ -1,12 +1,12 @@
 namespace axo
 
 /// The body of a request ready to be sent, with the headers it needs set on `headers`.
-priv fn write_body(data: Data, mut headers: Headers, config: Config) -> Data fails { Error } {
+priv fn write_body(move data: Data, mut headers: Headers, config: Config) -> Data fails { Error } {
     if data is .File(_) { headers.set_default("Content-Type", "application/octet-stream") }
-    if data is .File(_) || data is .Stream(_) || data is .Source(_) { return data.clone() }
+    if data is .File(_) || data is .Stream(_) || data is .Source(_) || data is .Bytes(_) { return data }
     // A form with files from disk is written while it is sent.
-    if data is .Form(form) && has_paths(form) && !(headers.get("Content-Type") ?? "").contains("application/json") { return data.clone() }
-    match write_bytes(data, mut headers, config)? { .Some(bytes) => .Bytes(bytes.clone()), .None => .Empty }
+    if data is .Form(form) && has_paths(form) && !(headers.get("Content-Type") ?? "").contains("application/json") { return data }
+    match move (write_bytes(data, mut headers, config)?) { .Some(bytes) => .Bytes(bytes), .None => .Empty }
 }
 
 priv fn wrong_data() -> Error {
@@ -62,9 +62,9 @@ priv fn write_bytes(data: Data, mut headers: Headers, config: Config) -> Option<
 priv fn write_form(form: FormData, mut headers: Headers) -> Vec<u8> {
     let boundary = free_boundary(form)
     headers.set("Content-Type", "multipart/form-data; boundary=$boundary")
-    let out: Vec<u8> = []
-    for piece in write_parts(form, boundary) { if piece is .Bytes(bytes) { out.append_cloned(bytes) } }
-    out
+    let out = std.bytes.Bytes.new()
+    for piece in write_parts(form, boundary) { if piece is .Bytes(bytes) { out.push_bytes(bytes) } }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn has_paths(form: FormData) -> bool { for part in form.parts { if part.path.is_some() { return true } }; false }
@@ -130,7 +130,7 @@ priv fn raw_body(move bytes: Vec<u8>, config: Config) -> Data {
     if config.response_type is .Some(.Bytes) { return .Bytes(bytes) }
     let encoding = config.response_encoding ?? .Utf8
     if encoding != .Utf8 { return .Text(decode(bytes, encoding)) }
-    let text = std.text.from_utf8_lossy(bytes)
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
     if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
     .Text(text)
 }
@@ -161,21 +161,21 @@ priv fn decode(bytes: Vec<u8>, encoding: Encoding) -> str {
     }
 }
 
-/// `raw` as axios hands it over: JSON when it reads as JSON, otherwise text.
-priv fn read_body(raw: Data, config: Config) -> Data fails { Error } {
+/// `raw` as JSON when axios would read it as such, `None` when it stays what it is.
+priv fn read_body(raw: Data, config: Config) -> Option<Data> fails { Error } {
     if raw is .Text(text) {
         let flags = config.transitional ?? Transitional {}
         let wanted = config.response_type is .Some(.Json)
         if text.is_empty() || !(wanted || (flags.forced_json_parsing && config.response_type.is_none())) {
-            return raw.clone()
+            return .None
         }
         return match try std.json.Value.parse(text) {
-            .Ok(value) => .Json(if config.parse_reviver.is_some() { revived("", value, config) ?? .Null } else { value.clone() }),
+            .Ok(value) => .Some(.Json(if config.parse_reviver.is_some() { revived("", value, config) ?? .Null } else { value.clone() })),
             .Err(e) if wanted && !flags.silent_json_parsing => fail Error { code: .BadResponse, message: "$e" },
-            .Err(_) => raw.clone(),
+            .Err(_) => .None,
         }
     }
-    raw.clone()
+    .None
 }
 
 /// Gives each value to the `parse_reviver`, the inner ones first.

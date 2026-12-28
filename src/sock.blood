@@ -229,7 +229,7 @@ fn Sock.nest(move s: Sock, host: str, roots: tls.TrustStore, limit: Limit) -> So
             },
             .Ok(.NeedMore { hs: next }) => {
                 let got: Result<u64, Fault> = match sent {
-                    .Ok(_) => try read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit),
+                    .Ok(_) => try read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, READ_CHUNK, limit),
                     .Err(e) => .Err(e.clone()),
                 }
                 match got {
@@ -276,13 +276,33 @@ fn Sock.fill(mut s: Sock, limit: Limit) -> bool needs { std.sys.Net, std.sys.Pol
             if out.len() > 0 { let _ = Sock.send_raw(mut s, out, limit) }
             if more { return true }
             if s.ended { return false }
-            if read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, limit)? == 0 { s.ended = true }
+            if read_line(mut s.line, mut s.poll, mut s.events, mut s.wire, READ_CHUNK, limit)? == 0 { s.ended = true }
         }
     }
     if s.ended { return false }
-    let n = read_line(mut s.line, mut s.poll, mut s.events, mut s.rx, limit)?
+    let n = read_line(mut s.line, mut s.poll, mut s.events, mut s.rx, READ_CHUNK, limit)?
     if n == 0 { s.ended = true }
     n > 0
+}
+
+/// Adds up to `most` bytes to `into`, waiting for them if none are there. They go straight from the
+/// connection to `into` when they can. `0` when the peer has closed.
+fn Sock.pour(mut s: Sock, mut into: std.bytes.Bytes, most: u64, limit: Limit) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    if s.rx.len() == 0 && s.inner.is_none() && !s.ended {
+        let from = into.len()
+        let n = read_line(mut s.line, mut s.poll, mut s.events, mut into, most, limit)?
+        if n == 0 { s.ended = true }
+        if n <= most { return n }
+        s.rx.push_bytes(into.view_range(from + most, from + n))
+        into.truncate(from + most)
+        return most
+    }
+    if s.rx.len() == 0 && !Sock.fill(mut s, limit)? { return 0 }
+    let n = std.num.min(most, s.rx.len())
+    into.push_bytes(s.rx.view_range(0, n))
+    s.rx.consume(n)
+    n
 }
 
 /// Takes up to `most` bytes that have arrived.
@@ -293,13 +313,14 @@ fn Sock.take(mut s: Sock, most: u64) -> Vec<u8> {
     out
 }
 
-priv fn read_line(mut line: Line, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, limit: Limit) -> u64
+/// Reads once from the connection. TLS gives a whole record, even when that is more than `most`.
+priv fn read_line(mut line: Line, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, most: u64, limit: Limit) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
     let cur: Line = move line
     match move cur {
         .Closed => { line = .Closed; 0 },
         .Clear { fd } => {
-            let got = try read_clear(fd, mut poll, mut events, mut into, limit)
+            let got = try read_clear(fd, mut poll, mut events, mut into, most, limit)
             line = .Clear { fd }
             match got { .Ok(n) => n, .Err(e) => fail e.clone() }
         },
@@ -311,10 +332,10 @@ priv fn read_line(mut line: Line, mut poll: std.sys.Poller, mut events: Vec<std.
     }
 }
 
-priv fn read_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, limit: Limit) -> u64
+priv fn read_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, most: u64, limit: Limit) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
     loop {
-        match try std.sys.Net.recv_upto(fd, mut into, READ_CHUNK) {
+        match try std.sys.Net.recv_upto(fd, mut into, most) {
             .Ok(n) => return n,
             .Err(e) if e.is_interrupted() => continue,
             .Err(e) if would_block(e) => {},

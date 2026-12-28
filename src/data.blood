@@ -31,9 +31,9 @@ pub fn Stream.close(s: Stream) needs { Adapter } { Adapter.close(s) }
 
 /// Everything that is left.
 pub fn Stream.bytes(s: Stream) -> Vec<u8> needs { Adapter } fails { Error } {
-    let out: Vec<u8> = []
-    while s.next()? is .Some(piece) { out.append_cloned(piece) }
-    out
+    let out = std.bytes.Bytes.new()
+    while s.next()? is .Some(piece) { out.push_bytes(piece) }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Everything that is left, as text.
@@ -76,7 +76,7 @@ pub struct Response {
     pub status: u16,
     pub status_text: str,
     pub headers: Headers,
-    /// The config the request was made with.
+    /// The config the request was made with. The one an [[Adapter]] gives is replaced by it.
     pub config: Config,
     /// The address that answered, after redirects.
     pub url: str,
