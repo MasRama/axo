@@ -20,6 +20,10 @@ pub fn main() fails { axo.Error, std.sys.IoError } {
 > [!WARNING]
 > Experimental. Blood is pre-alpha and its TLS is unaudited, so do not send real secrets with axo.
 
+## Speed
+
+<img src=".github/benchmark.png" width="640" alt="Where axo 0.1.0 beats axios 1.23.0 on a local server: start and one request 42 times faster, memory for one request 18 times less, GET 8 at a time 15 times faster, GET one at a time 4.9 times, POST JSON 4.4 times, 100 MB download as text 2.6 times and as bytes 1.8 times.">
+
 ## How close to axios
 
 **477 of 483 cases** give the same result as axios 1.23.0 in Node: the same request on the wire, and the same response or error for the caller. CI sends every case with both. The other 6 are different on purpose:
