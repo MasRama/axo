@@ -32,14 +32,14 @@ pub fn main() fails { axo.Error, std.sys.IoError } {
 
 ## Install
 
-You need Linux and Blood 0.0.24. Add axo to your `package.blood`, with what it and its own dependencies may use:
+You need Linux and Blood 0.0.25. Add axo to your `package.blood`, with what it and its own dependencies may use:
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
     src: "src"
-    toolchain: "0.0.24"
+    toolchain: "0.0.25"
     deps: [
         Dep {
             name: "axo"
