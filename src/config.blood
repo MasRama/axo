@@ -218,6 +218,11 @@ pub fn Config.merge(defaults: Config, request: Config) -> Config {
     }
 }
 
+/// `config` without its body, which can be large.
+fn Config.bare(config: Config) -> Config {
+    Config.merge(config, Config { url: config.url.clone(), method: config.method, method_name: config.method_name.clone() })
+}
+
 priv fn merge_params(a: Option<std.json.Value>, b: Option<std.json.Value>) -> Option<std.json.Value> {
     match (a, b) {
         (.Some(x), .Some(y)) => .Some(merge_values(x, y)),

@@ -77,7 +77,14 @@ pub fn Instance.get_uri(api: Instance, config: Config = Config {}) -> str fails 
 
 /// Sends the request `config` describes.
 pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
+    api.launch(config.clone())?
+}
+
+/// `request` for a config that nobody else needs. Bodies can be large, so from here on they are moved.
+priv fn Instance.launch(api: Instance, move config: Config) -> Response needs { Adapter } fails { Error } {
+    let data = std.mem.replace(mut config.data, .Empty)
     let merged = Config.merge(api.defaults, config)
+    merged.data = data
     if merged.method.is_none() { merged.method = .Some(api.defaults.method ?? .Get) }
     if merged.method_name.is_some() { merged.method = .Some(.Query) }
     let common = Headers.new()
@@ -94,7 +101,7 @@ pub fn Instance.request(api: Instance, config: Config = Config {}) -> Response n
     if newest_first { steps.reverse() }
 
     let together = for step in steps { if !step.synchronous { break false } } else { true }
-    let ready: Result<Config, Error> = if together { run_together(steps, merged) } else { run(steps, .Ok(merged)) }
+    let ready: Result<Config, Error> = if together { run_together(steps, move merged) } else { run(steps, .Ok(move merged)) }
     let answer: Result<Response, Error> = match move ready {
         .Ok(c) => try dispatch(move c),
         .Err(e) => .Err(e),
@@ -117,12 +124,12 @@ priv fn run<T>(steps: Vec<Interceptor<T>>, move first: Result<T, Error>) -> Resu
     now
 }
 
-priv fn run_together(steps: Vec<Interceptor<Config>>, first: Config) -> Result<Config, Error> {
-    let now = first.clone()
+priv fn run_together(steps: Vec<Interceptor<Config>>, move first: Config) -> Result<Config, Error> {
+    let now = move first
     for step in steps {
         let apply = step.fulfilled ?? continue
-        match apply(now.clone()) {
-            .Ok(next) => now = next.clone(),
+        match move (apply(now.clone())) {
+            .Ok(next) => now = next,
             .Err(e) => {
                 let recover = step.rejected ?? return .Err(e.clone())
                 if recover(e.clone()) is .Err(worse) { return .Err(worse.clone()) }
@@ -138,28 +145,28 @@ priv fn Config.aimed(config: Config, method: http.Method, url: str) -> Config {
 }
 
 pub fn Instance.get(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Get, url))?
+    api.launch(config.aimed(.Get, url))?
 }
 pub fn Instance.delete(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Delete, url))?
+    api.launch(config.aimed(.Delete, url))?
 }
 pub fn Instance.head(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Head, url))?
+    api.launch(config.aimed(.Head, url))?
 }
 pub fn Instance.options(api: Instance, url: str, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Options, url))?
+    api.launch(config.aimed(.Options, url))?
 }
 pub fn Instance.post(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(Config { data: data.clone(), ..config.aimed(.Post, url) })?
+    api.launch(Config { data: data.clone(), ..config.aimed(.Post, url) })?
 }
 pub fn Instance.put(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(Config { data: data.clone(), ..config.aimed(.Put, url) })?
+    api.launch(Config { data: data.clone(), ..config.aimed(.Put, url) })?
 }
 pub fn Instance.patch(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(Config { data: data.clone(), ..config.aimed(.Patch, url) })?
+    api.launch(Config { data: data.clone(), ..config.aimed(.Patch, url) })?
 }
 pub fn Instance.query(api: Instance, url: str, data: Data = .Empty, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(Config { data: data.clone(), ..config.aimed(.Query, url) })?
+    api.launch(Config { data: data.clone(), ..config.aimed(.Query, url) })?
 }
 
 priv fn Config.multipart(config: Config, data: Data) -> Config {
@@ -170,15 +177,15 @@ priv fn Config.multipart(config: Config, data: Data) -> Config {
 
 /// `post` with `data` as `multipart/form-data`.
 pub fn Instance.post_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Post, url).multipart(data))?
+    api.launch(config.aimed(.Post, url).multipart(data))?
 }
 /// `put` with `data` as `multipart/form-data`.
 pub fn Instance.put_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Put, url).multipart(data))?
+    api.launch(config.aimed(.Put, url).multipart(data))?
 }
 /// `patch` with `data` as `multipart/form-data`.
 pub fn Instance.patch_form(api: Instance, url: str, data: Data, config: Config = Config {}) -> Response needs { Adapter } fails { Error } {
-    api.request(config.aimed(.Patch, url).multipart(data))?
+    api.launch(config.aimed(.Patch, url).multipart(data))?
 }
 
 /// The address a request would go to.

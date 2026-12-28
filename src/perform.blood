@@ -32,11 +32,12 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
     let start = std.sys.Clock.now()
     let method = config.method ?? .Get
     let headers = config.headers.clone()
-    let data = config.data.clone()
-    if data is .Text(text) { data = .Bytes(std.bytes.of_str(text)) }
+    let data = config.data
+    // What is sent instead of `data`: after some redirects nothing, or what a stream gave the first time.
+    let instead: Option<Data> = if data is .Text(text) { .Some(.Bytes(std.bytes.of_str(text))) } else { .None }
     if data is .Json(_) || data is .Search(_) { fail wrong_data() }
     let wanted = target(path, "")?
-    let size = match data { .Bytes(b) => b.len(), _ => 0 }
+    let size = match data { .Bytes(b) => b.len(), .Text(text) => text.len(), _ => 0 }
     if data is .File(file) {
         size = match try std.sys.Fs.stat(file) { .Ok(s) => s.len, .Err(e) => fail explain(.Dial(e), Rules.of(config), .None) }
         if size > 0 { headers.set("Content-Type", "application/octet-stream") }
@@ -72,7 +73,7 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
 
     let first = Target.origin(now)
     let ms = config.timeout ?? 0
-    let trip = Trip { config: config.clone(), limit: Limit { until: if ms > 0 { .Some(start + ms * 1_000_000) } else { .None }, signal: config.signal } }
+    let trip = Trip { config: config.bare(), limit: Limit { until: if ms > 0 { .Some(start + ms * 1_000_000) } else { .None }, signal: config.signal } }
     trip.pieces = pieces
     trip.streamed = data is .Stream(_) || data is .Source(_)
     let h2 = uses_http2(config)
@@ -89,13 +90,17 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
         let sending = headers.clone()
         if auth is .Some(a) && Target.origin(now) == first { sending.set("Authorization", basic(a)) }
         trip.proxy = if h2 || config.socket_path.is_some() { .None } else { proxy_for(now, config)? }
-        let kept: Vec<u8> = []
-        let reached = match try exchange(pool, trip, now, method, sending, data, max_hops > 0, mut kept) {
+        let kept = std.bytes.Bytes.new()
+        let got: Result<Reached, Fault> = match instead {
+            .Some(other) => try exchange(pool, trip, now, method, sending, other, max_hops > 0, mut kept),
+            .None => try exchange(pool, trip, now, method, sending, data, max_hops > 0, mut kept),
+        }
+        let reached = match move got {
             .Ok(r) => r,
             .Err(e) => fail if h2 { no_stream(e, Rules.of(config)) } else { explain(e, Rules.of(config), .None) },
         }
         let Reached { sock, head, key } = move reached
-        if data is .Stream(_) || data is .Source(_) { data = .Bytes(kept) }
+        if trip.streamed && instead.is_none() { instead = .Some(.Bytes(std.bytes.Bytes.into_vec(move kept))) }
 
         let location = head.headers.get("location") ?? ""
         if max_hops > 0 && head.status >= 300 && head.status < 400 && !location.is_empty() {
@@ -105,7 +110,7 @@ priv fn perform(pool: std.sync.Mutex<Pool>, config: Config) -> Response
             let from = now.clone()
             if (head.status == 301 || head.status == 302) && method is .Post || head.status == 303 && !(method is .Get | .Head) {
                 method = .Get
-                data = .Empty
+                instead = .Some(.Empty)
                 drop_headers(mut headers, "content-")
             }
             now = redirect(from, head, method, mut headers, config)?
@@ -121,7 +126,7 @@ priv struct Reached { sock: Sock, head: Head, key: str }
 
 /// Sends the request on a kept connection or a new one.
 priv fn exchange(
-    pool: std.sync.Mutex<Pool>, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: Vec<u8>,
+    pool: std.sync.Mutex<Pool>, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: std.bytes.Bytes,
 ) -> Reached
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, Variables, UnixSockets, Events, Source, Aborts,
@@ -270,7 +275,7 @@ priv fn tunnel(pool: std.sync.Mutex<Pool>, move sock: Sock, server: ProxyServer,
 
 /// Sends one request on an open connection and reads the head of the answer.
 priv fn round(
-    pool: std.sync.Mutex<Pool>, mut sock: Sock, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: Vec<u8>,
+    pool: std.sync.Mutex<Pool>, mut sock: Sock, trip: Trip, to: Target, method: http.Method, headers: Headers, data: Data, replay: bool, mut kept: std.bytes.Bytes,
 ) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Source, Aborts } fails { Fault } {
     if uses_http2(trip.config) {
         let length: Option<u64> = match data {
@@ -368,7 +373,7 @@ priv struct Upload {
 }
 
 priv fn send_all(
-    pool: std.sync.Mutex<Pool>, mut sock: Sock, head: std.bytes.Bytes, data: Data, chunked: bool, length: Option<u64>, to: Target, trip: Trip, replay: bool, mut kept: Vec<u8>,
+    pool: std.sync.Mutex<Pool>, mut sock: Sock, head: std.bytes.Bytes, data: Data, chunked: bool, length: Option<u64>, to: Target, trip: Trip, replay: bool, mut kept: std.bytes.Bytes,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Events, Source, Aborts } fails { Fault } {
     let config = trip.config
     let up = Upload {
@@ -415,7 +420,7 @@ priv fn send_all(
                 }
                 match next {
                     .Ok(.Some(piece)) => {
-                        if up.replay { kept.append_cloned(piece) }
+                        if up.replay { kept.push_bytes(piece) }
                         Upload.piece(mut up, mut sock, piece)?
                     },
                     .Ok(.None) => break,
@@ -519,25 +524,19 @@ priv fn receive(pool: std.sync.Mutex<Pool>, move sock: Sock, move head: Head, me
         pace: Pace { rate: (config.max_rate ?? MaxRate {}).download },
         rules,
     }
-    let response = Response { data: .Empty, status, status_text: reason, headers, config: config.clone(), url: link.url.clone() }
+    let response = Response { data: .Empty, status, status_text: reason, headers, config: config.bare(), url: link.url.clone() }
     if config.response_type is .Some(.Stream) {
         response.data = .Stream(Stream { id: x.id })
         pool.with { mut p => p.open.push(move x) }
     } else {
-        let bytes: Vec<u8> = []
-        loop {
-            match try Exchange.next(mut x) {
-                .Ok(.Some(piece)) => bytes.append_cloned(piece),
-                .Ok(.None) => break,
-                .Err(e) => {
-                    let why = explain(e, Rules.of(config), .Some(response))
-                    Exchange.close(move x)
-                    fail why
-                },
-            }
+        match move (try Exchange.rest(mut x)) {
+            .Ok(all) => { finish(pool, move x); response.data = .Bytes(std.bytes.Bytes.into_vec(move all)) },
+            .Err(e) => {
+                let why = explain(e, Rules.of(config), .Some(response))
+                Exchange.close(move x)
+                fail why
+            },
         }
-        finish(pool, move x)
-        response.data = .Bytes(bytes)
     }
     response.duration = (std.sys.Clock.now() - link.start) / 1_000_000
     response
@@ -671,7 +670,7 @@ priv fn tidy(path: str) -> str {
 
 /// The answer to a `data:` address, which holds its own body.
 priv fn data_answer(url: str, config: Config) -> Response fails { Error } {
-    let answer = Response { data: .Bytes([]), status: 200, status_text: "OK", headers: Headers.new(), config: config.clone(), url: url.clone() }
+    let answer = Response { data: .Bytes([]), status: 200, status_text: "OK", headers: Headers.new(), config: config.bare(), url: url.clone() }
     if !((config.method ?? .Get) is .Get) {
         answer.status = 405
         answer.status_text = "method not allowed"

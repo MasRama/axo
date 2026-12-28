@@ -140,6 +140,9 @@ priv fn whole_number(text: str) -> Option<u64> {
     try std.text.parse_u64(text)
 }
 
+/// How much of a body to read at once when all of it is wanted.
+priv const BULK: u64 = 262_144;
+
 /// What is left of a body on the wire.
 priv struct Body { framing: http.BodyFraming, left: u64 = 0, chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(), h2: bool = false, done: bool = false }
 
@@ -179,6 +182,20 @@ fn Body.next(mut b: Body, mut s: Sock, limit: Limit) -> Option<Vec<u8>>
     .None
 }
 
+/// Whether what is on the wire is the body itself, with nothing in between.
+fn Body.is_bare(b: Body) -> bool { !b.h2 && b.framing is .Sized(_) | .UntilClose }
+
+/// Adds the next piece of a bare body to `into`, and says how long it is.
+fn Body.pour(mut b: Body, mut s: Sock, mut into: std.bytes.Bytes, limit: Limit) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Aborts } fails { Fault } {
+    let sized = b.framing is .Sized(_)
+    let n = Sock.pour(mut s, mut into, if sized { std.num.min(b.left, BULK) } else { BULK }, limit)?
+    if n == 0 && sized { fail .Cut }
+    if sized { b.left -= n }
+    b.done = if sized { b.left == 0 } else { n == 0 }
+    n
+}
+
 /// Undoes the `Content-Encoding` of a body as it arrives.
 priv enum Unpack {
     Plain,
@@ -213,7 +230,7 @@ fn Unpack.push(mut u: Unpack, data: Vec<u8>, mut out: Vec<u8>, max: u64) fails {
     }
     let now: Unpack = std.mem.replace(mut u, .Plain)
     match move now {
-        .Plain => out.append_cloned(data),
+        .Plain => out = data.clone(),
         .Unknown { raw } => u = .Unknown { raw },
         .Gzip { decoder } => {
             let at: u64 = 0
@@ -251,7 +268,7 @@ fn Unpack.finish(u: Unpack, mut out: Vec<u8>, max: u64) fails { Fault } {
     if data.is_empty() { return }
     if kind == .Brotli {
         match try brotli.decompress(data.view_of(), max) {
-            .Ok(plain) => out.append_cloned(plain),
+            .Ok(plain) => out = plain.clone(),
             .Err(e) => fail if "$e".contains("Large") { Fault.TooLong } else { Fault.Broken("$e") },
         }
         return
@@ -260,7 +277,7 @@ fn Unpack.finish(u: Unpack, mut out: Vec<u8>, max: u64) fails { Fault } {
     let got = if kind == .Deflate { try std.compress.deflate.inflate(data.view_of(), options) }
         else { try std.compress.deflate.inflate_zlib(data.view_of(), options) }
     match got {
-        .Ok(plain) => out.append_cloned(plain),
+        .Ok(plain) => out = plain.clone(),
         .Err(std.compress.deflate.Error.OutputTooLarge) => fail .TooLong,
         .Err(e) => fail .Broken("$e"),
     }

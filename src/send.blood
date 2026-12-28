@@ -6,39 +6,52 @@ pub const VERSION: str = "0.0.0"; // x-release-please-version
 /// Sends one request and reads the answer: axios's `dispatchRequest`.
 priv fn dispatch(move config: Config) -> Response needs { Adapter } fails { Error } {
     let method = config.method ?? .Get
+    let data = std.mem.replace(mut config.data, .Empty)
     let ready = config.clone()
     if config.transform_request is .Some(steps) {
-        for i in 0..steps.len() { let step = steps[i]; ready.data = step(move ready.data, mut ready.headers).clone() }
+        for i in 0..steps.len() { let step = steps[i]; data = step(move data, mut ready.headers).clone() }
     }
-    ready.data = match try write_body(ready.data, mut ready.headers, config) { .Ok(d) => d.clone(), .Err(e) => fail e.about(ready) }
+    ready.data = match move (try write_body(move data, mut ready.headers, config)) { .Ok(d) => d, .Err(e) => fail Error.about(move e, move ready) }
     if method is .Post | .Put | .Patch { ready.headers.set_default("Content-Type", "application/x-www-form-urlencoded") }
     ready.method = .Some(method)
-    let answer = match move (try Adapter.send(ready)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
-    match move (try settle(move answer)) { .Ok(r) => r, .Err(e) => fail e.about(ready) }
+    match move (try Adapter.send(ready)) {
+        .Ok(answer) => {
+            answer.config = ready
+            match move (try settle(move answer)) {
+                .Ok(r) => r,
+                .Err(e) => { if e.response is .Some(r) { e.config = .Some(r.config.clone()) }; fail e },
+            }
+        },
+        .Err(e) => fail Error.about(move e, move ready),
+    }
 }
 
-priv fn Error.about(e: Error, config: Config) -> Error {
-    let out = e.clone()
-    if out.config.is_none() { out.config = .Some(config.clone()) }
-    out
+/// `e` with the request it is about, also in its response.
+priv fn Error.about(move e: Error, move config: Config) -> Error {
+    if e.response is .Some(r) { let whole = r.clone(); whole.config = config.clone(); e.response = .Some(whole) }
+    if e.config.is_none() { e.config = .Some(config) }
+    e
 }
 
 /// Applies `transform_response` and `validate_status`.
 priv fn settle(move response: Response) -> Response fails { Error } {
     let status = response.status
     // axios hands over what a `data:` address holds as bytes, unless text was asked for.
-    let raw = response.config.response_type is .Some(.Text) || !std.text.lower(response.url).starts_with("data:")
-    if raw && response.data is .Bytes(bytes) { response.data = raw_body(bytes.clone(), response.config) }
+    let as_is = !(response.config.response_type is .Some(.Text)) && std.text.lower(response.url).starts_with("data:")
+    let data: Data = match move (std.mem.replace(mut response.data, .Empty)) {
+        .Bytes(bytes) => if as_is { .Bytes(bytes) } else { raw_body(move bytes, response.config) },
+        other => other,
+    }
     if response.config.transform_response is .Some(steps) {
-        for i in 0..steps.len() {
-            let step = steps[i]
-            response.data = step(response.data.clone(), response.headers, status).clone()
-        }
+        for i in 0..steps.len() { let step = steps[i]; data = step(move data, response.headers, status).clone() }
     } else {
-        response.data = try { read_body(response.data, response.config)? } catch {
-            e => fail Error { code: e.code, message: e.message.clone(), response: .Some(response) },
+        match move (try read_body(data, response.config)) {
+            .Ok(.Some(value)) => data = value,
+            .Ok(.None) => {},
+            .Err(e) => { response.data = data; e.response = .Some(response); fail e },
         }
     }
+    response.data = data
     if status_ok(response.config, status) { return response }
     fail Error {
         code: if status >= 400 && status < 500 { .BadRequest } else { .BadResponse },
