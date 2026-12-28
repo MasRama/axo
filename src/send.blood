@@ -1,7 +1,7 @@
 namespace axo
 
 /// The version axo reports in `User-Agent`.
-pub const VERSION: str = "0.0.0"; // x-release-please-version
+pub const VERSION: str = "0.1.0"; // x-release-please-version
 
 /// Sends one request and reads the answer: axios's `dispatchRequest`.
 priv fn dispatch(move config: Config) -> Response needs { Adapter } fails { Error } {
