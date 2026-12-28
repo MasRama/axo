@@ -41,6 +41,8 @@ const certs = certificates();
 /** A proxy that writes down what it is asked for. `refuse` is the status it answers everything with. */
 async function serveProxy({ refuse, secure } = {}, seen = []) {
   const handler = (req, res) => {
+    // Programs that look for open ports ask for a bare path, which no client of a proxy does.
+    if (!URL.canParse(req.url)) return res.writeHead(400).end();
     seen.push({ proxy: req.url, method: req.method, headers: { host: req.headers.host, authorization: req.headers['proxy-authorization'] ?? null } });
     if (refuse) { res.sendDate = false; return res.writeHead(refuse, { 'X-Proxy': 'no' }).end('refused'); }
     const to = new URL(req.url);

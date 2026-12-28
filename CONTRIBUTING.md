@@ -4,7 +4,7 @@ Open an issue first for changes to the public API. Small fixes can go straight t
 
 ## Setup
 
-You need Linux, [Blood](https://github.com/anomalyco/blood) 0.0.24, Clang 16 or newer, lld, OpenSSL and Node 24.
+You need Linux, [Blood](https://github.com/anomalyco/blood) 0.0.25, Clang 16 or newer, lld, OpenSSL and Node 24.
 
 ```sh
 git config core.hooksPath .githooks
